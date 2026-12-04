@@ -48,7 +48,7 @@ score = al.read_scoring_file("PGS000001_hmPOS_GRCh37.txt.gz")
 w = al.harmonize_weights(score, ref)                  # also aligns AF, reports matched weight mass
 ```
 
-Every filter can stamp a per-row status array (`al.new_status(len(ss))`, passed as `status=`), so you can see which stage dropped each variant and write the table with `al.write_status_table`.
+File QC, harmonisation, SD and frequency filters can stamp a per-row status array (`al.new_status(len(ss))`, passed as `status=`). The LD screen returns a mask; `align --status-out` also records its drops. See the guide for mapping statuses between input and aligned rows.
 
 ## Command line
 
@@ -96,7 +96,7 @@ Each command writes `<out>.log.json` with the parse, QC, harmonisation and cover
   - The split-half LD-consistency screen (DENTIST-style) with full-window confirmation, on dense, int8, low-rank or lazily provided LD, or on LD formed block by block from a PLINK `.bed` reference.
 - **Effect sizes.** ldpred3 weight tables, PGS Catalog reading and writing, and alignment of either to a reference.
 
-[docs/guide.md](docs/guide.md) has the rules, defaults and the deliberate differences from ldpred3. A hands-on pass over download → inspect → clean → align is [docs/walkthrough.md](docs/walkthrough.md), with the same flow as a notebook in [docs/walkthrough.ipynb](docs/walkthrough.ipynb).
+[docs/guide.md](docs/guide.md) explains the workflow, allele conventions and diagnostic limits, with one overview figure, API rules and defaults. A hands-on pass over download → inspect → clean → align is [docs/walkthrough.md](docs/walkthrough.md), with the same flow as a notebook in [docs/walkthrough.ipynb](docs/walkthrough.ipynb).
 
 ## Consumers
 
@@ -111,7 +111,7 @@ Each command writes `<out>.log.json` with the parse, QC, harmonisation and cover
 - Privé F, Arbel J, Aschard H, et al. [Identifying and correcting for misspecifications in GWAS summary statistics and polygenic scores](https://doi.org/10.1016/j.xhgg.2022.100136). *HGG Advances* (2022). Source of the SD and frequency checks and the per-variant N imputation.
 - Lambert SA, Gil L, Jupp S, et al. [The Polygenic Score Catalog as an open database for reproducibility and systematic evaluation](https://doi.org/10.1038/s41588-021-00783-5). *Nature Genetics* (2021).
 - Sollis E, Mosaku A, Abid A, et al. [The NHGRI-EBI GWAS Catalog: knowledgebase and deposition resource](https://doi.org/10.1093/nar/gkac1010). *Nucleic Acids Research* (2023).
-- Yengo L, Vedantam S, Marouli E, et al. [A saturated map of common genetic variants associated with human height](https://doi.org/10.1038/s41586-022-05275-y). *Nature* (2022). The screen example in the guide uses its chr22 statistics.
+- Yengo L, Vedantam S, Marouli E, et al. [A saturated map of common genetic variants associated with human height](https://doi.org/10.1038/s41586-022-05275-y). *Nature* (2022). A large GWAS illustrating why LD-reference quality matters.
 
 ## AI assistance
 
@@ -119,5 +119,5 @@ Parts of the code and documentation were generated with AI assistance and review
 
 ## Status
 
-Version 0.3.2. MIT licence. If you use allelign, please cite it — see
+Version 0.3.3. MIT licence. If you use allelign, please cite it — see
 [CITATION.cff](CITATION.cff).

@@ -4,6 +4,18 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-04
+
+### Added
+
+- A methods overview figure in the guide, with a reproducible PNG/PDF generator.
+
+### Changed
+
+- The guide now includes the workflow and overview figure, allele and
+  sample-size examples, and explicit distinctions between default filters,
+  optional diagnostics, row statuses and untested variants.
+
 ### Fixed
 
 - The low-coverage alignment warning no longer says that LDSC keeps the full
