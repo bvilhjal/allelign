@@ -13,7 +13,8 @@ import importlib
 import pytest
 
 LDPRED3_PRIVATE_IMPORTS = {
-    "allelign._common": ["atomic_text"],
+    "allelign._common": [
+        "atomic_text", "finite_control", "integer_at_least", "validate_seed"],
     "allelign.align": [
         "_CACHE_ATTR", "_INDEX_CACHE_LOCK", "_ReferenceLoci", "_factorize",
         "_query_locus", "_reference_coverage", "_rows", "_variant_indices"],
