@@ -428,8 +428,10 @@ def resolve_ref(ref, *, build=None, opener=None):
         label = f"COVID-HGI R7 {parsed['analysis']}"
         extra = {"url": covidhgi_url(parsed["analysis"]),
                  "genome_build": "GRCh37",
-                 "note": "all_inv_var_meta_effective is the per-variant "
-                         "effective N; the ALL-population file"}
+                 "note": "all_inv_var_meta_effective is sum over cohorts of "
+                         "N_case N_control / (N_case + N_control), a quarter "
+                         "of the balanced effective N; read_sumstats "
+                         "multiplies it by four. The ALL-population file"}
     elif provider == "gbmi":
         label = (f"GBMI {parsed['endpoint']} {parsed['stratum']} "
                  f"({GBMI_RELEASE})")

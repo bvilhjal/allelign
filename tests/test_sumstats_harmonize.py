@@ -1308,3 +1308,24 @@ def test_odds_ratio_beta_warning_never_guesses_a_transformation(tmp_path):
     np.testing.assert_allclose(original.beta, odds)
     corrected = read_sumstats(path, **{"or": "BETA"})
     np.testing.assert_allclose(corrected.beta, np.log(odds))
+
+
+def test_missing_identifier_tokens_never_match_by_identifier():
+    # "NA" in both tables is no identifier: rows match by position only.
+    import allelign
+    from allelign.sumstats import Sumstats
+    from allelign.variants import Variants
+    ref = Variants(chrom=np.array(["1", "1"], dtype=object),
+                   id=np.array(["NA", "NA"], dtype=object),
+                   pos=np.array([100, 200]), a1=np.array(["A", "C"], dtype=object),
+                   a2=np.array(["G", "T"], dtype=object))
+    ss = Sumstats(id=np.array(["NA", "NA"], dtype=object),
+                  chrom=np.array(["1", "1"], dtype=object),
+                  pos=np.array([200, 100]), ea=np.array(["C", "A"], dtype=object),
+                  oa=np.array(["T", "G"], dtype=object), beta=np.array([0.1, 0.2]),
+                  se=np.full(2, 0.01), n_eff=np.full(2, 1e4),
+                  eaf=np.full(2, 0.3), info=np.ones(2))
+    h = allelign.harmonize(ss, ref, liftover=False)
+    np.testing.assert_array_equal(np.sort(h.var_index), [0, 1])
+    np.testing.assert_array_equal(h.beta[np.argsort(h.src_index)], [0.1, 0.2])
+    assert allelign.diagnose_match(ss, ref)["rsid_overlap"] == 0

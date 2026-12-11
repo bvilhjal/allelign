@@ -38,7 +38,8 @@ from itertools import repeat
 import numpy as np
 
 from . import status as _st
-from .alleles import (allele_orientation as _allele_orientation,
+from .alleles import (MISSING_IDS, has_id,
+                      allele_orientation as _allele_orientation,
                       is_ambiguous as _ambiguous_pair,
                       normalize_chrom as _norm_chrom,
                       reverse_complement as _complement)
@@ -122,11 +123,11 @@ def _build_id_index(variants):
     alternate_id = getattr(variants, "alternate_id", None)
     by_id = {}
     for i, vid in enumerate(v_id):
-        if vid and vid != ".":
+        if vid and vid not in MISSING_IDS:
             by_id.setdefault(vid, []).append(i)
         if alternate_id is not None:
             aid = alternate_id[i]
-            if aid and aid != "." and aid != vid:
+            if aid and aid not in MISSING_IDS and aid != vid:
                 by_id.setdefault(aid, []).append(i)
     return by_id
 
@@ -604,8 +605,8 @@ def harmonize(sumstats, variants, *, drop_ambiguous=True, status=None,
     indices across calls.
 
     ``status`` is an optional ``int8`` array of ``len(sumstats)`` codes
-    (:mod:`allelign.status`): every dropped row is stamped with its reason
-    and matched rows stay 0. Such calls take the row loop -- the same rule
+    (:mod:`allelign.status`): every dropped row still at 0 is stamped with its
+    reason (an earlier code is kept) and matched rows stay 0. Such calls take the row loop -- the same rule
     set and the same result, at O(rows) Python.
 
     With ``liftover="auto"`` (the default), an alignment covering less than
@@ -619,9 +620,12 @@ def harmonize(sumstats, variants, *, drop_ambiguous=True, status=None,
     """
     if liftover not in ("auto", False, None):
         raise ValueError(f"liftover must be 'auto' or False, not {liftover!r}")
+    # A lifted retry restarts from the caller's codes, not the first pass's.
+    prior = None if status is None or liftover != "auto" else np.array(status)
     result = _harmonize(sumstats, variants, drop_ambiguous, status)
     if liftover == "auto":
-        result = _auto_liftover(sumstats, variants, result, drop_ambiguous, status)
+        result = _auto_liftover(sumstats, variants, result, drop_ambiguous,
+                                status, prior)
     return result
 
 
@@ -686,7 +690,8 @@ def _build_mismatch_signature(sumstats, variants, result, *, sample=20_000):
             and len(result) < AUTO_LIFTOVER_MAX_POSITIONAL_MATCH * positioned)
 
 
-def _auto_liftover(sumstats, variants, result, drop_ambiguous, status):
+def _auto_liftover(sumstats, variants, result, drop_ambiguous, status,
+                   prior=None):
     """Lift a poorly matched, build-mismatched alignment over and match again."""
     from dataclasses import is_dataclass
 
@@ -709,7 +714,8 @@ def _auto_liftover(sumstats, variants, result, drop_ambiguous, status):
         result.log["liftover"] = {"applied": False, "detected": found}
         return result
     lifted, lift_log = _lo.liftover(sumstats, found["sumstats_build"], found["reference_build"])
-    fresh = None if status is None else _st.new_status(len(status))
+    fresh = None if status is None else (
+        _st.new_status(len(status)) if prior is None else prior.copy())
     again = _harmonize(lifted, variants, drop_ambiguous, fresh)
     record = {**lift_log, "detected": found, "n_matched_before": len(result),
               "n_matched_after": len(again)}
@@ -755,7 +761,8 @@ def _harmonize_rows(sumstats, variants, entry, drop_ambiguous, status=None):
     """The reference row-by-row implementation of :func:`harmonize`."""
 
     def _drop(k, code):
-        if status is not None:
+        # The first reason stands: a row the caller already rejected keeps it.
+        if status is not None and status[k] == 0:
             status[k] = code
 
     by_id = entry[1]
@@ -1165,8 +1172,8 @@ def diagnose_match(sumstats, variants, *, sample=2000):
 
     Returns a dict with overlap counts and a human-readable ``message``.
     """
-    gid = {v for v in variants.id if v and v != "."}
-    sid = {s for s in sumstats.id if s}
+    gid = {v for v in variants.id if has_id(v)}
+    sid = {s for s in sumstats.id if has_id(s)}
     rsid_overlap = len(sid & gid)
 
     gpos = {(_norm_chrom(variants.chrom[i]), int(variants.pos[i]))
@@ -1272,7 +1279,7 @@ def reanchor_on_identifier(sumstats, variants, *, label="sumstats",
     n_anchored = n_moved = n_ambiguous = n_absent = n_missing_id = 0
     for k in range(n_rows):
         key = ids[k]
-        if not key:
+        if not has_id(key):
             n_missing_id += 1
             keep[k] = False
             continue

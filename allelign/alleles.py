@@ -8,7 +8,19 @@ Ported unchanged from ldpred3's harmonisation module.
 from __future__ import annotations
 
 __all__ = ["normalize_chrom", "reverse_complement", "is_ambiguous",
-           "allele_orientation", "CHROM_ALIASES", "AUTOSOMES"]
+           "allele_orientation", "CHROM_ALIASES", "AUTOSOMES", "MISSING_IDS",
+           "has_id"]
+
+#: Identifier tokens that mean "no identifier". GBMI writes ``NA``; read
+#: literally, every such row shares one identifier, so duplicate QC drops
+#: them all and ID matching could pair them with each other.
+MISSING_IDS = frozenset(("", ".", "-", "NA", "na", "N/A", "n/a", "NULL", "null",
+                         "NaN", "nan", "None", "none"))
+
+
+def has_id(value):
+    """Whether ``value`` is a usable variant identifier."""
+    return bool(value) and value not in MISSING_IDS
 
 _COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
 

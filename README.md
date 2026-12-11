@@ -108,7 +108,7 @@ Each command writes `<out>.log.json` with the parse, QC, harmonisation and cover
 ## References
 
 - Chen W, Wu Y, Zheng Z, et al. [Improved analyses of GWAS summary statistics by reducing data heterogeneity and errors](https://doi.org/10.1038/s41467-021-27438-7). *Nature Communications* (2021). The LD-consistency screen is DENTIST's statistic.
-- Privé F, Arbel J, Aschard H, et al. [Identifying and correcting for misspecifications in GWAS summary statistics and polygenic scores](https://doi.org/10.1016/j.xhgg.2022.100136). *HGG Advances* (2022). Source of the SD and frequency checks and the per-variant N imputation.
+- Privé F, Arbel J, Aschard H, et al. [Identifying and correcting for misspecifications in GWAS summary statistics and polygenic scores](https://doi.org/10.1016/j.xhgg.2022.100136). *HGG Advances* (2022). Source of the SD and frequency checks; the per-variant N imputation adapts its information proxy.
 - Lambert SA, Gil L, Jupp S, et al. [The Polygenic Score Catalog as an open database for reproducibility and systematic evaluation](https://doi.org/10.1038/s41588-021-00783-5). *Nature Genetics* (2021).
 - Sollis E, Mosaku A, Abid A, et al. [The NHGRI-EBI GWAS Catalog: knowledgebase and deposition resource](https://doi.org/10.1093/nar/gkac1010). *Nucleic Acids Research* (2023).
 - Yengo L, Vedantam S, Marouli E, et al. [A saturated map of common genetic variants associated with human height](https://doi.org/10.1038/s41586-022-05275-y). *Nature* (2022). A large GWAS illustrating why LD-reference quality matters.

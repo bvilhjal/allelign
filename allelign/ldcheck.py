@@ -112,6 +112,13 @@ def _block_size(block):
     arr = np.asarray(block)
     if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
         raise ValueError("each dense LD block must be a square matrix")
+    if arr.dtype == np.int8 and np.any(np.diagonal(arr) != _Q8):
+        # int8 is read as round(127 R): a diagonal of 1 means the block was
+        # cast from correlations, and every off-diagonal entry is then 0.
+        raise ValueError("int8 LD diagonal must equal 127 (round(127 R))")
+    if arr.dtype.kind in "iub" and arr.dtype != np.int8:
+        raise ValueError(f"dense LD of dtype {arr.dtype} is not supported; "
+                         "use float, or int8 storing round(127 R)")
     return int(arr.shape[0])
 
 
@@ -741,7 +748,14 @@ def ld_blocks_from_genotypes(genotypes, sizes, *, dtype=np.float32):
     ``genotypes`` is ``(n_samples, m)``: allele counts with ``-1`` or NaN for
     missing calls (mean-imputed per variant). Returns ``[(R, idx), ...]`` in
     ``dtype``; monomorphic variants get zero off-diagonal correlation.
+    ``dtype=np.int8`` stores ``round(127 R)`` (diagonal 127), the encoding
+    :func:`ld_consistency_screen` and ldpred3 read; other integer types are
+    refused, since a plain cast would truncate every correlation to 0.
     """
+    dtype = np.dtype(dtype)
+    if dtype.kind in "iub" and dtype != np.int8:
+        raise ValueError(f"dtype {dtype} cannot hold correlations; use a float "
+                         "type, or int8 for round(127 R)")
     G = np.asarray(genotypes)
     if G.ndim != 2:
         raise ValueError("genotypes must be (n_samples, n_variants)")
@@ -765,6 +779,8 @@ def ld_blocks_from_genotypes(genotypes, sizes, *, dtype=np.float32):
         X = np.divide(X, sd, out=np.zeros_like(X), where=sd > 0)
         R = (X.T @ X) / X.shape[0]
         R[np.diag_indices(s)] = 1.0
+        if dtype == np.int8:
+            R = np.clip(np.rint(R * _Q8), -_Q8, _Q8)
         out.append((R.astype(dtype),
                     np.arange(start, start + s, dtype=np.int64)))
         start += s

@@ -274,6 +274,9 @@ SCORING_COLUMNS = {
 _SCORING_COLUMNS = SCORING_COLUMNS
 _NON_ADDITIVE = ("is_dominant", "is_recessive", "is_haplotype", "is_diplotype",
                  "is_interaction")
+#: Per-genotype weights (PGS Catalog ``dosage_{0,1,2}_weight``): a populated
+#: one replaces the additive ``effect_weight`` for its row.
+_DOSAGE_WEIGHTS = ("dosage_0_weight", "dosage_1_weight", "dosage_2_weight")
 _RATIO_WEIGHTS = ("or", "hr", "odds_ratio", "hazard_ratio")
 _TRUE = ("true", "t", "yes", "y", "1")
 _MISSING_ALLELE = ("", ".", "NA", "N/A", "NULL")
@@ -368,9 +371,11 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
       ``hm_inferOtherAllele`` fills it row by row.
     * ``weight_type`` OR/HR (odds or hazard ratios) are log-transformed; a
       non-positive ratio is an error.
-    * Dominant, recessive, haplotype, diplotype and interaction rows cannot be
-      represented by an additive dosage score; they are dropped and counted
-      (``drop_non_additive=False`` keeps them, which is wrong for every one).
+    * Dominant, recessive, haplotype, diplotype and interaction rows, and rows
+      with a populated ``dosage_{0,1,2}_weight``, cannot be represented by an
+      additive dosage score; they are dropped and counted in
+      ``n_non_additive`` (the dosage rows also in ``n_dosage_specific``).
+      ``drop_non_additive=False`` keeps them, which is wrong for every one.
 
     ``keep(id, position) -> bool`` prefilters rows a reference cannot match,
     so a genome-wide file aligned to a small panel never stores their strings.
@@ -401,7 +406,10 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
                              f"chromosome and position, found {header}")
         flag_cols = [i for i, name in enumerate(header)
                      if name.strip().lower() in _NON_ADDITIVE]
+        dosage_cols = [i for i, name in enumerate(header)
+                       if name.strip().lower() in _DOSAGE_WEIGHTS]
         n_read = n_flagged = n_bad_weight = n_inferred_oa = n_bad_pos = 0
+        n_dosage = 0
         ids, chroms, eas, oas = [], [], [], []
         poss, ws, retained = array("q"), array("d"), array("q")
         width = len(header)
@@ -412,6 +420,15 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
             if flag_cols and any(fields[i].strip().lower() in _TRUE
                                  for i in flag_cols):
                 n_flagged += 1
+                if drop_non_additive:
+                    continue
+            elif dosage_cols and any(fields[i].strip().upper()
+                                     not in _MISSING_ALLELE
+                                     for i in dosage_cols):
+                # An additive score cannot carry per-genotype weights; empty
+                # dosage fields in a mixed file leave the row additive.
+                n_flagged += 1
+                n_dosage += 1
                 if drop_non_additive:
                     continue
             try:
@@ -459,7 +476,8 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
                        for name in ("chrom", "pos") if used[name]]
     harmonized_columns = bool(coordinate_used) and all(coordinate_used)
     log = {"n_rows": n_read, "n_kept": int(weight.size),
-           "n_non_additive": n_flagged, "n_unparsable_weight": n_bad_weight,
+           "n_non_additive": n_flagged, "n_dosage_specific": n_dosage,
+           "n_unparsable_weight": n_bad_weight,
            "n_inferred_other_allele": n_inferred_oa,
            "n_unparsable_position": n_bad_pos,
            "columns_used": {k: v for k, v in used.items() if v},

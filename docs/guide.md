@@ -62,7 +62,7 @@ e.g. `read_sumstats(path, ea="A1", beta=6)`. Files are split on tabs, commas
 or whitespace, with no CSV quoting: a comma inside a field shifts later
 columns.
 
-- **Effects.** An OR column becomes `beta = log(OR)`. A missing SE is recovered as `|beta| / z`, with z from the p-value or from `-log10 p`; tiny p-values are handled in log space. A BETA column that looks like odds ratios (almost all positive, centred near 1) warns, but nothing is inferred.
+- **Effects.** An OR column becomes `beta = log(OR)`. A missing SE is recovered as `|beta| / z`, with z from the p-value or, where that is unusable (0 after underflow, 1, missing), from `-log10 p`; tiny p-values are handled in log space. A BETA column that looks like odds ratios (almost all positive, centred near 1) warns, but nothing is inferred.
 - **Frequencies.** Only effect-allele frequencies are mapped automatically. MAF is not, because it does not say which allele it counts.
 - **Missing values.** A blank or non-numeric position becomes 0 (missing). Empty lines are skipped.
 - **Association tests.** With a `TEST` column, only `ADD` and REGENIE's
@@ -81,8 +81,8 @@ columns.
 | REGENIE | `GENPOS` is the position when there is no `BP`; `LOG10P` recovers SE |
 | BOLT | `BP` wins over `GENPOS` (genetic position) |
 | GCTA fastGWA | `AF1` is the frequency of `A1` |
-| COVID-HGI | `rsid` identifies the variant and `CHR`/`POS` give its location |
-| GWAS Catalog harmonised | with `hm_beta` or `hm_odds_ratio`, the `hm_` columns are used as one set, and the submitted frequency is dropped if there is no `hm_effect_allele_frequency` (it may count the other allele); without a harmonised effect, the submitted columns are used |
+| COVID-HGI | `rsid` identifies the variant and `CHR`/`POS` give its location; `all_inv_var_meta_effective` is multiplied by four (see Sample size) |
+| GWAS Catalog harmonised | with `hm_beta` or `hm_odds_ratio`, the `hm_` columns are used as one set, and the submitted frequency is dropped if there is no `hm_effect_allele_frequency` (it may count the other allele); without a harmonised effect, the submitted columns are used; without both `hm_effect_allele` and `hm_other_allele`, every `hm_` column is ignored, so a field only an `hm_` column holds must be mapped explicitly |
 | PGC daner | `FRQ_U_<n>` (control frequency of A1) is the EAF when no EAF column exists |
 | Neale UKB | `variant` = `chr:pos:ref:alt`, effect on ALT |
 | FinnGen | `alt` is the effect allele, `af_alt` the EAF |
@@ -104,7 +104,13 @@ For 2,000 cases and 8,000 controls, this is 6,400 rather than the total of
 3. per-variant case and control counts, using equation (1) (warns);
 4. a total-N column.
 
-`parse_log["n_eff_source"]` records the source used. For a meta-analysis,
+`parse_log["n_eff_source"]` records the source used. COVID-HGI R7's
+`all_inv_var_meta_effective` is not on the scale of equation (1): it stores
+$\lfloor\sum_i a_i b_i/(a_i+b_i)\rfloor$ over contributing cohorts with
+$a_i$ cases and $b_i$ controls, a quarter of equation (1) summed over cohorts.
+This held exactly on all 1,426 R7 rows whose cohorts could be identified from
+the published rosters. The reader multiplies that column by four and records
+`parse_log["n_eff_scale"]`; a scalar N is never rescaled. For a meta-analysis,
 prefer a published `Neff`: applying equation (1) to summed counts can
 overstate information when case fractions differ between cohorts.
 `anchor_n_eff(ss, target)` rescales a per-variant column's median down to a
@@ -171,11 +177,11 @@ validated boundary for adequate coverage.
 `harmonize` checks a poorly matched alignment for a build mismatch by itself (`liftover="auto"`, the default). When fewer than half of the reference variants match and a sample of the unmatched rows shows the mismatch signature (identifiers the reference holds at other coordinates, or rows with coordinates that match almost nothing), `detect_build` asks which UCSC liftover makes the rows agree with the reference. If one does, the rows are lifted over and matched again. The result is kept when it matches at least twice as many variants, with a `RuntimeWarning` and `log["liftover"]` as the record. Inputs under 1,000 rows and well-matched alignments are never checked; `liftover=False` turns the check off. The two UCSC chain files are downloaded once into the cache and checked against their SHA-256.
 
 - `detect_build(ss, variants)` compares a sample of positions with the reference as they are and after each liftover; `relation` is `same`, `differ` (with both builds named) or `unclear`. No identifiers are needed.
-- `liftover(ss, source, target)` returns a new table in input row order and a log. A row that cannot be lifted to a primary chromosome loses its coordinates and identifier, and a reversed block reverse-complements the alleles, so `beta` counts the same allele.
+- `liftover(ss, source, target)` returns a new table in input row order and a log. A row that cannot be lifted to a primary chromosome loses its coordinates and identifier, and a reversed block reverse-complements the alleles, so `beta` counts the same allele. A multibase row must lift as a whole interval: an equal-length substitution moves to the lower lifted end, while an interval across a chain gap, or an indel in a reversed block (which cannot be re-anchored without the reference sequence), is left unmapped (`n_multibase_unresolved`). A lifted `ScoringFile` reports the target build.
 - `check_build` refuses mismatched declared builds.
 - `reanchor_on_identifier` moves rows onto the reference's coordinates for their identifiers. It drops rows whose identifier is absent, held at several loci, or missing. It is not a liftover.
 
-On the CLI, mismatched `--sumstats-build`/`--reference-build` declarations are lifted over (`status="lifted"`, with a `liftover` record in the log) unless `--reanchor-on-identifier` is given (`status="reanchored"`); with `--no-liftover` they are refused, and the automatic check is off. The build log retains `declared` and `reference` and names the `output` build. The usual allele checks apply afterwards.
+On the CLI, mismatched `--sumstats-build`/`--reference-build` declarations are lifted over (`status="lifted"`, with a `liftover` record in the log) unless `--reanchor-on-identifier` is given (`status="reanchored"`); with `--no-liftover` they are refused, and the automatic check is off. The build log retains `declared` and `reference` and names the `output` build, which is the reference's build whenever rows were lifted, including by the automatic check (`lifted_from` then names the source). The usual allele checks apply afterwards.
 
 We recommend declaring known builds rather than relying on automatic
 detection. For example:
@@ -209,7 +215,7 @@ every listed check.
 | Check | Default | Drops |
 |---|---|---|
 | `qc_sumstats` validity | finite beta; finite SE > 0 and N > 0 | invalid rows |
-| duplicates | on | every copy of a repeated id (or chrom:pos:alleles) |
+| duplicates | on | every copy of a repeated id (or chrom:pos:alleles where the id is missing: empty, `.`, `NA` and similar tokens) |
 | relative N | `n_eff >= 0.7 × median(finite positive N)` | low-N rows |
 | minor-allele frequency (MAF) / INFO | 0.01 / 0.7, where finite | rare / poorly imputed |
 | chi-square cap | off | `(beta/se)^2 > max_chisq` |
@@ -261,9 +267,16 @@ scale. Passing `chrom=` allows separate autosomal and non-autosomal anchors.
 
 These helpers do not themselves drop rows:
 
-- `impute_n_eff`: per-variant N (Privé et al. 2022). Leave `info` unset for
-  standard errors from imputed dosages because those already reflect imputation
-  uncertainty.
+- `impute_n_eff`: per-variant N from the information proxy
+  $x_j = 1/(\mathrm{SE}_j^2\, 2f_j(1-f_j))$, adapted from Privé et al. (2022),
+  who also keep a squared-effect term. It is scaled so that the median over
+  minor-allele-frequency bins of the per-bin 99th percentile equals the
+  supplied N, then capped there. Tied frequencies share a bin, so neither the
+  counted allele nor row order changes the result. Halving N or the dosage
+  variance gives the same SE, so this cannot separate them. Leave `info` unset
+  for standard errors from imputed dosages because those already reflect
+  imputation uncertainty; when given, INFO multiplies the capped estimate and a
+  known zero gives N = 0.
 - `genomic_control_factor`: undoes genomic control when the LDSC intercept is established below 1.
 - `implied_sample_size`: binary traits only; scalar or per-variant `reported_n`,
   with a ratio of medians. The default median excludes nonpositive/nonfinite
@@ -276,7 +289,7 @@ These helpers do not themselves drop rows:
 ### Row statuses and logs
 
 File QC, harmonisation, SD and frequency filters accept `status=`, an int8
-array from `new_status(n)` recording the first rejection for each row.
+array from `new_status(n)` recording the first rejection for each row (a later filter never overwrites it).
 Masks and statuses must index the same table: after subsetting or alignment,
 use the source indices to map reasons back to the original rows. The CLI
 handles this bookkeeping with `--status-out`, including LD-screen drops.
@@ -294,11 +307,11 @@ were skipped or suspended.
 The screen takes LD as `[(R, idx), …]` blocks partitioning the variants. `R` can be any of:
 
 - dense float;
-- int8 on ldpred3's `round(127 r)` scale;
+- int8 on ldpred3's `round(127 r)` scale (the diagonal must be 127; `ld_blocks_from_genotypes(..., dtype=np.int8)` writes this encoding);
 - low-rank (`U`, `residual_diag`, `scale`);
 - any object with a `window(rows)` method.
 
-`ld_blocks_from_genotypes` and `chromosome_blocks` build blocks from a genotype matrix in memory. For a PLINK reference, `ld_consistency_screen_genotypes(Bed(...), var_index, z)` reads one block of genotypes at a time, forms its LD, screens it and releases it. `Bed(..., samples=...)` restricts LD to one ancestry of a mixed panel. Each block's random splits come from a stream fixed by `(seed, block number)`. The CLI exposes this as `allelign align --ld-screen [--ld-keep FILE]`; dropped rows get the `dentist_outlier` status.
+`ld_blocks_from_genotypes` and `chromosome_blocks` build blocks from a genotype matrix in memory. For a PLINK reference, `ld_consistency_screen_genotypes(Bed(...), var_index, z)` reads one block of genotypes at a time, forms its LD, screens it and releases it. `Bed(..., samples=...)` restricts LD to one ancestry of a mixed panel. A two-column keep file is read as `FID IID` pairs, as PLINK reads it; a bare IID that occurs in several families is refused. Each block's random splits come from a stream fixed by `(seed, block number)`. The CLI exposes this as `allelign align --ld-screen [--ld-keep FILE]`; dropped rows get the `dentist_outlier` status.
 
 **How it works.** Each window is split at random into halves. Each half predicts the other through the LD (DENTIST's statistic, Chen et al. 2021). A flag is confirmed by the full-window leave-one-out statistic. The variant is dropped only if it has an LD neighbour and is not a private effect consistent with `R`.
 
@@ -334,7 +347,7 @@ LD and genotype variance; it does not estimate retained predictive accuracy.
     for submitted ones; mixed coordinates or missing harmonised-build metadata
     give an empty `ScoringFile.genome_build`, with mixed columns logged;
   - OR/HR weights are logged;
-  - non-additive rows are dropped;
+  - non-additive rows are dropped, including rows with a populated `dosage_{0,1,2}_weight` (`n_dosage_specific`);
   - `keep(id, position)` skips rows a reference cannot match, while the ratio check and the weight-mass denominator still read the whole file. `harmonize_weights` counts the skipped rows as unmatched.
 - **`write_pgs_scoring_file`** converts an ldpred3 table to a Catalog file with `effect_weight = WEIGHT/SD_REF`. The genome build is required, `#variants_number` is the row count, and `#sd_source` is `unspecified` when the table does not record it. `#variants_genome_wide` is not written, because the table may be one chromosome or a hits list. For plink2 `--score`, strip the `#` lines first.
 
@@ -365,7 +378,8 @@ without `-o` uses the cache and prints the path.
 `read_sumstats("GCST006630")`, `inspect_columns`, `detect_columns` and the
 `inspect`/`clean`/`align` commands resolve references when the argument is
 not an existing local file; a local file always wins. The reader records
-provenance under `parse_log["source"]`. A `PGS…` reference is refused by the
+provenance under `parse_log["source"]`; its `sha256_at_fetch` describes the
+bytes as downloaded, not a re-hash of the cached copy. A `PGS…` reference is refused by the
 summary-statistics reader because it is a scoring file.
 
 PGS cache entries use `<REF>/<requested build>/<remote filename>`. The

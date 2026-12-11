@@ -25,7 +25,7 @@ import numpy as np
 
 from . import status as _st
 from ._common import finite_control, integer_at_least, validate_boolean
-from .alleles import normalize_chrom
+from .alleles import MISSING_IDS, normalize_chrom
 from .warning_markers import AF_SAFETY_LIMIT
 
 __all__ = ["qc_sumstats", "sd_consistency_mask", "af_concordance_mask",
@@ -104,7 +104,7 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
 
     if drop_duplicates:
         ids = ss.id
-        bad = [i for i, v in enumerate(ids) if not (v and v != ".")]
+        bad = [i for i, v in enumerate(ids) if not v or v in MISSING_IDS]
         if bad:
             keys = list(ids)
             for i in bad:
@@ -411,15 +411,24 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
                  anchor_bins=50, info=None):
     """Recover per-variant effective N from ``se`` and frequency.
 
-    From Prive et al. (2022), ``N_j ~ 1 / (se_j^2 2 f_j (1-f_j))``. The
-    unknown constant is set so that the median over equal-count AF bins of the
-    per-bin ``anchor_quantile`` equals ``n_total`` (the best-typed variants in
-    each frequency range carry the full sample). Non-finite values become
-    ``n_total``, and estimates are clipped at ``n_total``.
+    An information proxy adapted from Prive et al. (2022, eqs. 4-5), who also
+    keep a squared-effect term and use trait-specific scales:
+    ``x_j = 1 / (se_j^2 2 f_j (1-f_j))`` is proportional to ``N_j`` for weak
+    effects. The unknown constant is set so that the median over equal-count
+    minor-allele-frequency bins of the per-bin ``anchor_quantile`` equals
+    ``n_total`` (the best-typed variants in each frequency range carry the
+    full sample). Bins depend on the minor allele frequency, so recoding the
+    counted allele changes nothing, and tied frequencies always share a bin,
+    so row order changes nothing. With fewer than two distinct bins the raw
+    quantile is used. Non-finite values become ``n_total``, and estimates are
+    clipped at ``n_total``.
 
     Supply ``info`` only when the standard errors exclude imputation
     uncertainty. Standard errors from an imputed-dosage GWAS already reflect
     the reduced genotype variance, so multiplying by INFO counts it twice.
+    INFO multiplies the clipped estimate: values above 1 count as 1, a known
+    zero gives N = 0, and a missing or negative INFO leaves the row's N
+    unchanged (``log["n_info_unusable"]``).
 
     Returns ``(n_imp, log)``. ``anchor_quantile`` is in ``[0, 1]`` and
     ``anchor_bins`` is an integer of at least 1.
@@ -439,21 +448,36 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
                          "impute N from")
     idx = np.flatnonzero(finite)
     n_bins = max(1, min(anchor_bins, idx.size // 10))
+    parts = []
     if n_bins > 1:
-        order = idx[np.argsort(af_ref[idx], kind="stable")]
+        # Rounded so that f and 1 - f, which differ in the last ulp, tie.
+        maf = np.round(np.minimum(af_ref[idx], 1.0 - af_ref[idx]), 12)
+        order = np.argsort(maf, kind="stable")
+        sorted_maf = maf[order]
+        # Each row goes to the bin of the first row sharing its frequency.
+        first = np.searchsorted(sorted_maf, sorted_maf, side="left")
+        bin_of = first * n_bins // idx.size
+        parts = np.split(idx[order], np.flatnonzero(np.diff(bin_of)) + 1)
+    if len(parts) > 1:
         per_bin = np.array([np.quantile(n_raw[part], anchor_quantile)
-                            for part in np.array_split(order, n_bins)])
+                            for part in parts])
         ref = float(np.median(per_bin))
-        anchor_basis = f"median of per-bin q{anchor_quantile:g} over {n_bins} bins"
+        anchor_basis = (f"median of per-bin q{anchor_quantile:g} over "
+                        f"{len(parts)} MAF bins")
     else:
         ref = float(np.quantile(n_raw[idx], anchor_quantile))
-        anchor_basis = "raw quantile (too few variants to bin)"
+        anchor_basis = ("raw quantile (too few variants to bin)" if n_bins == 1
+                        else "raw quantile (too few distinct frequencies to bin)")
     scale = n_total / ref if ref > 0 else 1.0
     n_imp = n_raw * scale
-    if info is not None:
-        n_imp = n_imp * np.asarray(info, dtype=float)
     n_imp = np.where(np.isfinite(n_imp) & (n_imp > 0), n_imp, n_total)
     n_imp = np.minimum(n_imp, n_total)
+    n_info_unusable = 0
+    if info is not None:
+        info = np.broadcast_to(np.asarray(info, dtype=float), n_imp.shape)
+        usable = np.isfinite(info) & (info >= 0)
+        n_info_unusable = int((~usable).sum())
+        n_imp = np.where(usable, n_imp * np.minimum(info, 1.0), n_imp)
     log = {
         "n_input": int(se.size),
         "n_total": n_total,
@@ -462,6 +486,8 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
         "anchor_basis": anchor_basis,
         "anchor_ref": float(ref),
     }
+    if info is not None:
+        log["n_info_unusable"] = n_info_unusable
     return n_imp, log
 
 

@@ -124,6 +124,14 @@ _ADDITIVE_TESTS = frozenset(("ADD", "ADD-CONDTL"))
 _EFFECTIVE_N_NAMES = frozenset({"n_eff", "neff", "n_effective", "effective_n",
                                 "all_inv_var_meta_effective"})
 
+#: Effective-N columns stored on another scale, with the factor that puts
+#: them on the balanced case-control scale ``4/(1/N_case + 1/N_control)``.
+#: COVID-HGI's ``all_inv_var_meta_effective`` is ``floor(sum_i a_i b_i /
+#: (a_i + b_i))`` over contributing cohorts (cases ``a_i``, controls ``b_i``):
+#: a quarter of that scale. It reproduced exactly on 1,426 R7 rows of all
+#: four analyses (outputs/reviews/allelign/2026-12-11-methods-code).
+_N_COLUMN_SCALE = {"all_inv_var_meta_effective": 4.0}
+
 _SUMSTATS_FIELDS = ("id", "chrom", "pos", "ea", "oa", "beta", "se", "n_eff",
                     "eaf", "info")
 
@@ -291,6 +299,23 @@ def _build_colmap(header, overrides):
                     del colmap[field]
             layout["gwas_catalog_harmonised_ignored"] = (
                 "no hm_beta or hm_odds_ratio; the submitted columns are used")
+    else:
+        # Without both harmonised alleles there is no complete hm_ set, and
+        # mixing an hm_ allele or effect with a submitted one can attach an
+        # effect to the wrong allele. Use the submitted columns only; a field
+        # they lack must then be mapped explicitly.
+        dropped = [lower[colmap[field]] for field in
+                   ("ea", "oa", "beta", "or", "eaf", "id", "chrom", "pos")
+                   if colmap.get(field) is not None
+                   and lower[colmap[field]].startswith("hm_")]
+        if dropped:
+            for field in ("ea", "oa", "beta", "or", "eaf", "id", "chrom", "pos"):
+                if (colmap.get(field) is not None
+                        and lower[colmap[field]].startswith("hm_")):
+                    del colmap[field]
+            layout["gwas_catalog_partial_harmonised"] = (
+                "hm_ columns without both hm_effect_allele and "
+                "hm_other_allele are ignored: " + ", ".join(dropped))
     # PLINK2 --glm: A1 is the tested allele, which may be REF or ALT.
     if (colmap.get("ea") is not None and lower[colmap["ea"]] == "a1"
             and colmap.get("oa") is not None and lower[colmap["oa"]] == "ref"):
@@ -413,10 +438,12 @@ def _resolve_source(path):
         meta = json.loads(Path(str(fetched) + ".meta.json").read_text())
     except (OSError, ValueError):
         meta = {}
-    for field in ("url", "harmonised", "genome_build", "trait", "sha256",
-                  "note"):
+    for field in ("url", "harmonised", "genome_build", "trait", "note"):
         if meta.get(field) is not None:
             provenance[field] = meta[field]
+    if meta.get("sha256") is not None:
+        # The digest of the bytes as fetched; the cached file is not re-hashed.
+        provenance["sha256_at_fetch"] = meta["sha256"]
     if provenance.get("harmonised") is False:
         warnings.warn(f"{ref}: using the submitted summary-statistics "
                       "file, which the GWAS Catalog has not harmonised; "
@@ -489,6 +516,8 @@ def inspect_columns(path, *, n_eff=None, n_cases=None, n_controls=None,
                        for k, v in layout.items()},
             "n_source": source if detail is None else f"{source}:{detail}",
             "missing": missing}
+    if source == "column" and detail in _N_COLUMN_SCALE:
+        info["n_scale"] = _N_COLUMN_SCALE[detail]
     if n_sampled and pending:
         info["effect_sample"] = {
             "n_rows": n_sampled,
@@ -578,7 +607,9 @@ def _fill_coords_from_id(ss, want_chrom, want_pos):
     than a missing one. A 100-id probe keeps rsID-only files off the loop.
     """
     ids = np.asarray(ss.id, dtype=object)
-    if not any(_coords_from_id(token) for token in ids[:100]):
+    # A colon anywhere, not just in the first rows: rsID-only files skip the
+    # loop, files whose packed ids start late do not.
+    if not any(":" in str(token) for token in ids):
         return 0
     chrom = np.empty(len(ids), dtype=object)
     chrom[:] = ""
@@ -638,15 +669,19 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
         colmap, layout = _build_colmap(header, col_overrides)
         lower = [h.strip().lower() for h in header]
 
+        hint = ("; " + layout["gwas_catalog_partial_harmonised"]
+                if "gwas_catalog_partial_harmonised" in layout else "")
         if "variant_string" not in layout:
             for req in ("ea", "oa"):
                 if req not in colmap:
                     raise ValueError(
                         f"could not find a '{req}' allele column in {path}; "
-                        f"header was {header}. Pass it explicitly, e.g. {req}=...")
+                        f"header was {header}. Pass it explicitly, e.g. "
+                        f"{req}=...{hint}")
         if "beta" not in colmap and "or" not in colmap:
             raise ValueError(
-                f"no effect column (beta/OR) found in {path}; header {header}")
+                f"no effect column (beta/OR) found in {path}; header "
+                f"{header}{hint}")
         source, detail = _n_plan(colmap, lower, col_overrides, forced_n)
         if source is None and require_n:
             raise ValueError(
@@ -680,6 +715,14 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
                         "read", RuntimeWarning, stacklevel=3)
             log["n_eff_source"] = (source if detail is None
                                    else f"{source}:{detail}") or "missing"
+            factor = _N_COLUMN_SCALE.get(detail) if source == "column" else None
+            if factor is not None:
+                ss.n_eff = ss.n_eff * factor
+                log["n_eff_scale"] = {
+                    "column": detail, "factor": factor,
+                    "reason": "sum of N_case N_control / (N_case + N_control) "
+                              "over cohorts; multiplied to the balanced "
+                              "case-control scale 4/(1/N_case + 1/N_control)"}
             if layout:
                 log["layout"] = {k: (header[v] if isinstance(v, int)
                                      and not isinstance(v, bool) else v)
@@ -1051,7 +1094,8 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
                     if math.isfinite(z) and z > 0:
                         se[k] = abs(float(beta[k])) / z
                         n_se_from_p += 1
-        elif need.any() and i_log10p is not None:
+            need = np.isnan(se) & ~np.isnan(beta)
+        if need.any() and i_log10p is not None:
             rows = np.flatnonzero(need & (beta != 0))
             for k, tok in zip(rows.tolist(), tokens(i_log10p, rows)):
                 z = _z_from_log10p(tok)
@@ -1190,12 +1234,11 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
 
         se = _to_float(f[i_se]) if i_se is not None else nan
         if isnan(se) and not isnan(beta) and beta != 0:
-            if i_pval is not None:
-                z = _two_sided_z(f[i_pval])
-            elif i_log10p is not None:
+            z = _two_sided_z(f[i_pval]) if i_pval is not None else nan
+            # An unusable P (0 after underflow, 1, missing) falls back to a
+            # -log10 P column describing the same test.
+            if not (isfinite(z) and z > 0) and i_log10p is not None:
                 z = _z_from_log10p(f[i_log10p])
-            else:
-                z = nan
             if isfinite(z) and z > 0:
                 se = abs(beta) / z
                 n_se_from_p += 1

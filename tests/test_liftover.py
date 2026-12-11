@@ -78,22 +78,55 @@ def test_read_chain_refuses_overlapping_blocks(tmp_path):
 def test_liftover_preserves_row_order_and_the_input(tmp_path):
     chain = lo.read_chain(_chain_file(tmp_path))
     ss = _sumstats(["rs1", "rs2", "rs3", "rs4"], ["1", "2", "1", ""], [101, 1, 201, 0],
-                   ["A", "AC", "G", "T"], ["G", "T", "C", "C"])
+                   ["A", "C", "G", "T"], ["G", "T", "C", "C"])
     lifted, log = lo.liftover(ss, "GRCh37", "GRCh38", chain=chain)
     assert len(lifted.id) == 4
     assert lifted.chrom.tolist() == ["1", "3", "", ""]
     assert lifted.pos.tolist() == [151, 1500, 0, 0]
     # Reverse strand: alleles reverse-complemented, so beta counts the same allele.
-    assert lifted.ea.tolist() == ["A", "GT", "G", "T"]
+    assert lifted.ea.tolist() == ["A", "G", "G", "T"]
     assert lifted.oa.tolist() == ["G", "A", "C", "C"]
     np.testing.assert_array_equal(lifted.beta, ss.beta)
     # The unmappable row can no longer match; the row without coordinates is kept.
     assert lifted.id.tolist() == ["rs1", "rs2", "", "rs4"]
     assert ss.id.tolist() == ["rs1", "rs2", "rs3", "rs4"]
-    assert ss.ea.tolist() == ["A", "AC", "G", "T"]
+    assert ss.ea.tolist() == ["A", "C", "G", "T"]
     assert lifted.id.dtype == lifted.ea.dtype == lifted.oa.dtype == object
     assert log["n_lifted"] == 2 and log["n_reverse_strand"] == 1
     assert log["n_unmapped"] == 1 and log["n_without_coordinates"] == 1
+
+
+def test_liftover_places_multibase_variants_by_their_interval(tmp_path):
+    chain = lo.read_chain(_chain_file(tmp_path))
+    # chr2 bases 10-11 land on chr3 1491-1490 (reversed): AG/CC becomes CT/GG
+    # starting at 1490, its lower end. A reversed indel cannot be re-anchored
+    # without the reference, and an interval across the chr1 gap is not whole.
+    ss = _sumstats(["mnp", "fwd", "indel", "gap"], ["2", "1", "2", "1"],
+                   [10, 120, 20, 200], ["AG", "AGT", "AC", "AC"],
+                   ["CC", "A", "A", "GT"])
+    lifted, log = lo.liftover(ss, "GRCh37", "GRCh38", chain=chain)
+    assert lifted.chrom.tolist() == ["3", "1", "", ""]
+    assert lifted.pos.tolist() == [1490, 170, 0, 0]
+    assert lifted.ea.tolist()[:2] == ["CT", "AGT"]
+    assert lifted.oa.tolist()[:2] == ["GG", "A"]
+    assert lifted.id.tolist() == ["mnp", "fwd", "", ""]
+    assert log["n_multibase"] == 4 and log["n_multibase_unresolved"] == 2
+    assert log["n_lifted"] == 2 and log["n_unmapped"] == 2
+
+
+def test_liftover_records_the_target_build_of_a_scoring_file(tmp_path):
+    from allelign.weights import ScoringFile
+    chain = lo.read_chain(_chain_file(tmp_path))
+    sf = ScoringFile(id=np.array(["rs1"], dtype=object),
+                     chrom=np.array(["1"], dtype=object),
+                     pos=np.array([101]), ea=np.array(["A"], dtype=object),
+                     oa=np.array(["G"], dtype=object), weight=np.array([0.2]),
+                     meta={"genome_build": "GRCh37"},
+                     log={"build_used": "GRCh37"})
+    lifted, _ = lo.liftover(sf, "GRCh37", "GRCh38", chain=chain)
+    assert lifted.genome_build == "GRCh38"
+    assert lifted.log["build_lifted_from"] == "GRCh37"
+    assert sf.genome_build == "GRCh37"
 
 
 class _FakeResponse(io.BytesIO):
@@ -292,3 +325,39 @@ def test_harmonize_rejects_an_unknown_liftover_mode():
     with pytest.raises(ValueError, match="liftover"):
         allelign.harmonize(_sumstats(ref.id, ref.chrom, ref.pos, ref.a1, ref.a2), ref,
                            liftover="always")
+
+
+def test_cli_output_build_follows_an_automatic_liftover(tmp_path, monkeypatch):
+    # Only the sumstats build is declared; the automatic check lifts the rows
+    # to the reference's coordinates, so the output is on that build.
+    import json
+    from allelign.cli import main
+    _install_shift_chains(monkeypatch, tmp_path)
+    ref = _reference(2000)
+    gwas = tmp_path / "gwas.tsv"
+    with open(gwas, "w") as fh:
+        fh.write("SNP\tCHR\tBP\tA1\tA2\tBETA\tSE\tN\n")
+        for vid, p in zip(ref.id, ref.pos):
+            fh.write(f"{vid}\t1\t{p + 50}\tA\tG\t0.1\t0.01\t1000\n")
+    bim = tmp_path / "ref.bim"
+    bim.write_text("".join(f"1\t{v}\t0\t{p}\tA\tG\n" for v, p in zip(ref.id, ref.pos)))
+    out = tmp_path / "aligned.tsv"
+    with pytest.warns(RuntimeWarning, match="GRCh38 and the reference on GRCh37"):
+        assert main(["align", str(gwas), "--reference", str(bim), "-o", str(out),
+                     "--sumstats-build", "GRCh38"]) == 0
+    build = json.loads((tmp_path / "aligned.tsv.log.json").read_text())["build"]
+    assert build["output"] == "GRCh37" and build["lifted_from"] == "GRCh38"
+    assert build["declared"] == "GRCh38" and build["status"] == "lifted"
+
+
+def test_a_lifted_retry_keeps_the_callers_status_codes(tmp_path, monkeypatch):
+    from allelign import status as st
+    _install_shift_chains(monkeypatch, tmp_path)
+    ref = _reference(3000)
+    ss = _sumstats(ref.id, ref.chrom, ref.pos + 50, ref.a1, ref.a2)
+    status = st.new_status(3000)
+    status[7] = st.NONFINITE
+    with pytest.warns(RuntimeWarning, match="lifted"):
+        h = allelign.harmonize(ss, ref, status=status)
+    assert status[7] == st.NONFINITE
+    assert np.count_nonzero(status) == 1 and len(h) == 3000

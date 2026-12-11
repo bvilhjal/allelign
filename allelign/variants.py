@@ -99,14 +99,15 @@ def read_pvar(path):
 
     ``a1`` is ``ALT``, the allele PLINK 2 dosages count by default, and ``a2``
     is ``REF``. Multi-allelic records (comma in ``ALT``) are skipped with a
-    warning: a single dosage cannot represent them.
+    warning: a single dosage cannot represent them. A headerless file follows
+    the ``.bim`` order, with (six columns) or without (five) the CM column.
     """
     chrom, ids, pos, a1, a2 = [], [], [], [], []
     pool = {}
     n_multi = 0
     col = None
     with open_text(path) as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, start=1):
             if line.startswith("##"):
                 continue
             if line.startswith("#"):
@@ -117,14 +118,22 @@ def read_pvar(path):
             if not f:
                 continue
             if col is None:
-                # A headerless .pvar follows the .bim column order.
-                col = {name: i for i, name in enumerate(
-                    ["CHROM", "ID", "CM", "POS", "ALT", "REF"])}
+                if len(f) not in (5, 6):
+                    raise ValueError(
+                        f"{path}: line {line_no} has {len(f)} fields; a "
+                        "headerless .pvar has 5 (CHROM ID POS ALT REF) or 6 "
+                        "(with CM after ID)")
+                names = (["CHROM", "ID", "CM", "POS", "ALT", "REF"]
+                         if len(f) == 6 else ["CHROM", "ID", "POS", "ALT", "REF"])
+                col = {name: i for i, name in enumerate(names)}
             try:
                 c, vid = f[col["CHROM"]], f[col["ID"]]
                 p, ref, alt = f[col["POS"]], f[col["REF"]], f[col["ALT"]]
             except KeyError as exc:
                 raise ValueError(f"{path}: header lacks column {exc}") from None
+            except IndexError:
+                raise ValueError(f"{path}: line {line_no} has {len(f)} fields, "
+                                 f"fewer than its header names") from None
             if "," in alt:
                 n_multi += 1
                 continue

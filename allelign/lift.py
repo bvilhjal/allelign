@@ -220,6 +220,51 @@ def _reverse_complemented(alleles, reverse, *, alternatives=False):
     return out
 
 
+def _allele_span(ea, oa):
+    """Per row: the longest allele, and whether every allele has that length."""
+    longest = np.ones(len(ea), dtype=np.int64)
+    equal = np.ones(len(ea), dtype=bool)
+    for k, (a, b) in enumerate(zip(ea, oa)):
+        if len(a) <= 1 and len(b) <= 1:
+            continue
+        lengths = {len(x.strip()) for x in [a, *str(b).split("/")]
+                   if x.strip()}
+        longest[k] = max(lengths, default=1)
+        equal[k] = len(lengths) <= 1
+    return longest, equal
+
+
+def _lift_multibase(chain, chrom, pos, ea, oa, new_chrom, new_pos, reverse,
+                    mapped):
+    """Place multibase rows by their whole allele interval, in place.
+
+    A single-base lift of the first base lands on the wrong end of a
+    multibase variant in a reversed block. An equal-length substitution is
+    kept when its last base lifts to the same chromosome, strand and
+    distance, and it moves to the lower lifted endpoint. An indel in a
+    reversed block cannot be re-anchored without the reference sequence and
+    is left unmapped, as is any row whose interval spans a chain gap.
+    Returns ``(n_multibase, n_unresolved)``.
+    """
+    longest, equal = _allele_span(ea, oa)
+    rows = np.flatnonzero(mapped & (longest > 1))
+    if not rows.size:
+        return 0, 0
+    span = longest[rows] - 1
+    end_chrom, end_pos, end_reverse, end_mapped = lift_positions(
+        chain, np.asarray(chrom, dtype=object)[rows], pos[rows] + span)
+    start = new_pos[rows]
+    step = np.where(reverse[rows], -span, span)
+    whole = (end_mapped & (end_chrom == new_chrom[rows])
+             & (end_reverse == reverse[rows]) & (end_pos - start == step))
+    ok = whole & (equal[rows] | ~reverse[rows])
+    lower = np.where(reverse[rows], end_pos, start)
+    new_pos[rows[ok]] = lower[ok]
+    bad = rows[~ok]
+    mapped[bad] = False
+    return int(rows.size), int(bad.size)
+
+
 def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
     """Move ``sumstats`` from build ``source`` to ``target``; returns ``(lifted, log)``.
 
@@ -227,7 +272,10 @@ def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
     cannot be lifted loses its identifier and coordinates and so matches
     nothing; rows without coordinates are left as they are. In reversed
     blocks the alleles are reverse-complemented, so ``beta`` keeps counting
-    the same allele.
+    the same allele. A multibase row is placed by its whole allele interval
+    (see ``log["n_multibase_unresolved"]`` for those that cannot be).
+    A :class:`~allelign.weights.ScoringFile` records ``target`` as its
+    ``genome_build``.
     """
     source, target = normalize_build(source), normalize_build(target)
     if chain is None:
@@ -235,19 +283,32 @@ def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
     pos = np.asarray(sumstats.pos, dtype=np.int64)
     has_coordinates = (pos > 0) & (_normalized(sumstats.chrom) != "")
     new_chrom, new_pos, reverse, mapped = lift_positions(chain, sumstats.chrom, pos)
+    n_multibase, n_unresolved = _lift_multibase(
+        chain, sumstats.chrom, pos, sumstats.ea, sumstats.oa, new_chrom,
+        new_pos, reverse, mapped)
+    new_chrom[~mapped] = ""
+    new_pos[~mapped] = 0
+    reverse[~mapped] = False
     unmapped = has_coordinates & ~mapped
     ids = np.array(sumstats.id, dtype=object, copy=True)
     ids[unmapped] = ""
     score_alleles = (isinstance(sumstats, ScoringFile)
                      or getattr(sumstats, "incomplete_other_allele", None) is not None)
+    extra = {}
+    if isinstance(sumstats, ScoringFile):
+        extra["log"] = {**sumstats.log, "build_used": target,
+                        "build_lifted_from": sumstats.genome_build or source}
     lifted = replace(sumstats, id=ids, chrom=new_chrom, pos=new_pos,
                      ea=_reverse_complemented(sumstats.ea, reverse),
                      oa=_reverse_complemented(sumstats.oa, reverse,
-                                             alternatives=score_alleles))
+                                             alternatives=score_alleles),
+                     **extra)
     log = {"source": source, "target": target, "n_rows": int(pos.size),
            "n_lifted": int(mapped.sum()), "n_reverse_strand": int(reverse.sum()),
            "n_unmapped": int(unmapped.sum()),
            "n_without_coordinates": int((~has_coordinates).sum()),
+           "n_multibase": n_multibase,
+           "n_multibase_unresolved": n_unresolved,
            "chain": CHAIN_FILES.get((source, target), ("custom",))[0]}
     return lifted, log
 

@@ -4,6 +4,58 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+Fixes from the 2026-12-11 methods and code review
+(`outputs/reviews/allelign/2026-12-11-methods-code/`).
+
+### Changed
+
+- **COVID-HGI effective N is four times larger.** R7's
+  `all_inv_var_meta_effective` stores `floor(sum_i a_i b_i / (a_i + b_i))`
+  over cohorts, a quarter of the balanced `4/(1/N_case + 1/N_control)` scale.
+  `read_sumstats` now multiplies it by four and records
+  `parse_log["n_eff_scale"]`; `inspect_columns` reports `n_scale`.
+  Results fitted on these files before this change used a quarter of N.
+- `impute_n_eff` bins by minor-allele frequency, keeps tied frequencies in
+  one bin and falls back to the raw quantile when fewer than two bins remain,
+  so neither the counted allele nor row order changes the estimate. INFO now
+  multiplies the capped estimate; a known zero gives N = 0 instead of the full
+  N, and missing or negative INFO leaves N unchanged (`n_info_unusable`).
+- Without both `hm_effect_allele` and `hm_other_allele`, every `hm_` column
+  is ignored rather than mixed with submitted columns, which could attach an
+  effect to the wrong allele. Explicit mappings still win.
+- `parse_log["source"]["sha256"]` is now `sha256_at_fetch`: the cached file is
+  not re-hashed.
+
+### Fixed
+
+- `ld_blocks_from_genotypes(..., dtype=np.int8)` stores `round(127 R)`; a plain
+  cast truncated every correlation to 0 and silently disabled the LD screen.
+  Dense int8 LD with a diagonal other than 127, and other integer types, are
+  refused.
+- A two-column keep file (`--ld-keep`, `read_sample_list`) is matched as
+  `FID IID` pairs, and a bare IID found in several families is refused.
+  Before, the family ID was discarded.
+- `NA`, `.`, `-` and similar identifier tokens count as missing: duplicate QC
+  keys such rows by coordinates and alleles instead of dropping them all, and
+  they never match by identifier.
+- PGS Catalog rows with a populated `dosage_{0,1,2}_weight` are counted as
+  non-additive (`n_dosage_specific`) and dropped by default.
+- `liftover` places a multibase variant by its whole interval: in a reversed
+  block an equal-length substitution moves to its lower lifted end, and
+  indels there, or intervals across a chain gap, are left unmapped
+  (`n_multibase_unresolved`). A lifted `ScoringFile` reports the target build.
+- `allelign align` names the reference build as `build.output` after an
+  automatic liftover (with `lifted_from`), not the declared source build.
+- An unusable p-value (0, 1, missing) falls back to a `LOG10P` column for SE.
+- Packed `CHR:POS` identifiers are unpacked even when the first 100 ids are
+  rsIDs.
+- `harmonize(..., status=)` keeps a row's first rejection code, including
+  across the automatic-liftover retry.
+- A headerless five-column `.pvar` (no CM) is read; malformed widths report
+  the line number.
+- The BED LD screen gathers each block's z-scores without copying the whole
+  vector per block.
+
 ## [0.3.3] - 2026-12-04
 
 ### Added

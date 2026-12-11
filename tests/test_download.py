@@ -266,19 +266,22 @@ def test_download_eqtl_row_filter(tmp_path):
 
 
 def test_download_gbmi_reads_through_alias_table(tmp_path):
-    header = ("#chr\tpos\trsid\tref\talt\tall_meta_AF\t"
+    # The released GBMI header: no effective-N column, per-variant counts.
+    header = ("#CHR\tPOS\tREF\tALT\trsid\tall_meta_AF\t"
               "inv_var_meta_beta\tinv_var_meta_sebeta\tinv_var_meta_p\t"
-              "all_inv_var_meta_effective\tN_case\tN_ctrl")
-    rows = ["1\t100\trs1\tA\tG\t0.3\t0.05\t0.01\t1e-3\t50000\t25000\t25000",
-            "1\t200\trs2\tC\tT\t0.7\t-0.04\t0.01\t2e-3\t48000\t24000\t24000"]
+              "inv_var_het_p\tdirection\tN_case\tN_ctrl\tn_dataset")
+    rows = ["1\t100\tA\tG\trs1\t0.3\t0.05\t0.01\t1e-3\t0.5\t+\t25000\t25000\t2",
+            "1\t200\tC\tT\trs2\t0.7\t-0.04\t0.01\t2e-3\t0.5\t-\t24000\t24000\t2"]
     body = _gz([header] + rows)
     opener = FakeOpener({GBMI_URL: FakeResponse(
         body, headers={"Content-Length": len(body)})})
     out = tmp_path / "gbmi.tsv.gz"
     dl.download_ref("GBMI:ASTHMA:EUR", out, opener=opener)
-    ss = read_sumstats(out)
+    with pytest.warns(RuntimeWarning, match="case and control"):
+        ss = read_sumstats(out)
     assert list(np.asarray(ss.id, dtype=object)) == ["rs1", "rs2"]
-    assert ss.n_eff[0] == 50000            # effective beats case/control
+    assert ss.n_eff[0] == pytest.approx(50000)   # 4 / (1/25000 + 1/25000)
+    assert ss.parse_log["n_eff_source"] == "case_control"
     assert abs(float(ss.eaf[0]) - 0.3) < 1e-12
 
 
@@ -415,6 +418,8 @@ def test_read_sumstats_fetches_bare_gcst(tmp_path, monkeypatch):
     assert source["ref"] == "GCST006630"
     assert source["harmonised"] is False
     assert source["url"] == DBP_URL
+    # The cached file is not re-hashed, so the digest is labelled as fetched.
+    assert "sha256" not in source and len(source["sha256_at_fetch"]) == 64
 
 
 def test_read_sumstats_local_file_named_like_ref_wins(tmp_path, monkeypatch):

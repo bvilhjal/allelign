@@ -34,8 +34,9 @@ def _prefix(path):
     return path
 
 
-def _read_fam_iids(path):
-    iids = []
+def _read_fam(path):
+    """``(fid, iid)`` object arrays from a ``.fam``."""
+    fids, iids = [], []
     with open(path) as fh:
         for line_no, line in enumerate(fh, start=1):
             f = line.split()
@@ -43,18 +44,24 @@ def _read_fam_iids(path):
                 continue
             if len(f) < 2:
                 raise ValueError(f"{path}: line {line_no} has no IID column")
+            fids.append(f[0])
             iids.append(f[1])
-    return np.array(iids, dtype=object)
+    return np.array(fids, dtype=object), np.array(iids, dtype=object)
 
 
 def read_sample_list(path):
-    """IIDs from a PLINK ``--keep``-style file: ``FID IID`` or one ``IID`` per line."""
+    """Samples from a PLINK ``--keep``-style file.
+
+    A two-column line gives an ``(FID, IID)`` pair, as PLINK reads it; a
+    one-column line gives a bare IID. :class:`Bed` matches pairs on both
+    fields and refuses a bare IID that names several ``.fam`` families.
+    """
     out = []
     with open(path) as fh:
         for line in fh:
             f = line.split()
             if f and not f[0].startswith("#"):
-                out.append(f[1] if len(f) > 1 else f[0])
+                out.append((f[0], f[1]) if len(f) > 1 else f[0])
     return out
 
 
@@ -62,7 +69,8 @@ class Bed:
     """A PLINK 1 fileset: ``prefix.bed`` with its ``.bim`` and ``.fam``.
 
     ``variants`` (the ``.bim`` table) is read on construction unless given.
-    ``samples`` restricts reads to some ``.fam`` rows: IIDs (strings), row
+    ``samples`` restricts reads to some ``.fam`` rows: ``(FID, IID)`` pairs,
+    IIDs (strings; refused when an IID occurs in more than one family), row
     indices, or a boolean mask -- for instance one ancestry of a mixed panel.
     Genotypes are read on demand.
     """
@@ -72,7 +80,7 @@ class Bed:
         prefix = _prefix(path)
         self.path = prefix + ".bed"
         self.variants = read_bim(prefix + ".bim") if variants is None else variants
-        self.iid = _read_fam_iids(prefix + ".fam")
+        self.fid, self.iid = _read_fam(prefix + ".fam")
         self.n_variants = len(self.variants)
         n_fam = self.iid.size
         if n_fam == 0:
@@ -126,6 +134,10 @@ class Bed:
     def _sample_rows(self, samples, n_fam, prefix):
         if samples is None:
             return None
+        if not isinstance(samples, np.ndarray):
+            samples = list(samples)
+            if any(isinstance(s, (tuple, list)) for s in samples):
+                return self._named_rows(samples, prefix)
         samples = np.asarray(samples)
         if samples.dtype == bool:
             if samples.shape != (n_fam,):
@@ -136,12 +148,47 @@ class Bed:
             if rows.size and (rows[0] < 0 or rows[-1] >= n_fam):
                 raise ValueError("sample index out of range")
         else:
-            wanted = {str(s) for s in samples.tolist()}
-            rows = np.flatnonzero([iid in wanted for iid in self.iid])
-            missing = len(wanted) - len({self.iid[r] for r in rows})
-            if missing:
-                warnings.warn(f"{missing:,} requested samples are not in "
-                              f"{prefix}.fam", RuntimeWarning, stacklevel=3)
+            # Bare IIDs, or an (n, 2) array of FID/IID pairs.
+            return self._named_rows(samples.tolist(), prefix)
+        if rows.size == 0:
+            raise ValueError("the sample selection keeps no samples")
+        return rows
+
+    def _named_rows(self, samples, prefix):
+        """``.fam`` rows for ``(FID, IID)`` pairs and bare IIDs."""
+        pairs, iids = set(), set()
+        for s in samples:
+            if isinstance(s, (tuple, list)):
+                if len(s) != 2:
+                    raise ValueError("a sample pair must be (FID, IID)")
+                pairs.add((str(s[0]), str(s[1])))
+            else:
+                iids.add(str(s))
+        if iids:
+            families = {}
+            for fid, iid in zip(self.fid.tolist(), self.iid.tolist()):
+                if iid in iids:
+                    families.setdefault(iid, set()).add(fid)
+            shared = sorted(i for i, f in families.items() if len(f) > 1)
+            if shared:
+                raise ValueError(
+                    f"{len(shared):,} requested IIDs occur in more than one "
+                    f"family of {prefix}.fam (e.g. {shared[0]!r}); give "
+                    "FID IID pairs")
+        found = set()
+        rows = []
+        for r, (fid, iid) in enumerate(zip(self.fid.tolist(), self.iid.tolist())):
+            if (fid, iid) in pairs:
+                rows.append(r)
+                found.add((fid, iid))
+            elif iid in iids:
+                rows.append(r)
+                found.add(iid)
+        missing = len(pairs) + len(iids) - len(found)
+        if missing:
+            warnings.warn(f"{missing:,} requested samples are not in "
+                          f"{prefix}.fam", RuntimeWarning, stacklevel=4)
+        rows = np.asarray(rows, dtype=np.int64)
         if rows.size == 0:
             raise ValueError("the sample selection keeps no samples")
         return rows
@@ -209,7 +256,7 @@ def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
             sl = slice(start, start + size)
             blocks = ld_blocks_from_genotypes(bed.read(rows[sl]), [size])
             keep, stats = ld_consistency_screen(
-                blocks, z[order][sl], seed=_block_seed(seed, b),
+                blocks, z[order[sl]], seed=_block_seed(seed, b),
                 return_stats=True, **screen_options)
             keep_sorted[sl] = keep
             n_tested += stats["n_tested"]

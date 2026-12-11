@@ -221,6 +221,15 @@ def test_reference_readers(tmp_path):
     headerless = read_pvar(bare)
     assert list(headerless.a1) == ["A"] and list(headerless.a2) == ["G"]
     assert list(headerless.pos) == [100]
+    # PLINK 2 also writes a headerless .pvar without the CM column.
+    five = tmp_path / "five.pvar"
+    five.write_text("1\trs1\t100\tA\tG\n2\trs2\t300\tC\tT\n")
+    v5 = read_pvar(five)
+    assert list(v5.pos) == [100, 300] and list(v5.a1) == ["A", "C"]
+    short = tmp_path / "short.pvar"
+    short.write_text("1\trs1\t100\tA\n")
+    with pytest.raises(ValueError, match="line 1 has 4 fields"):
+        read_pvar(short)
     assert len(read_variants(bim)) == 2
     with pytest.raises(ValueError):
         read_variants(tmp_path / "r.txt")

@@ -253,7 +253,9 @@ def test_effective_n_column_wins_over_total_n(tmp_path, jit, total, effective):
                   "rs1\tA\tG\t0.1\t0.01\t100000\t36000\n"
                   "rs2\tC\tT\t-0.1\t0.01\t99000\t35640\n")
     ss = read_sumstats(path)
-    np.testing.assert_array_equal(ss.n_eff, [36000, 35640])
+    # COVID-HGI's column is a quarter of the balanced scale (see below).
+    scale = 4 if effective == "all_inv_var_meta_effective" else 1
+    np.testing.assert_array_equal(ss.n_eff, [36000 * scale, 35640 * scale])
     assert ss.parse_log["n_eff_source"] == f"column:{effective.lower()}"
     assert ss.parse_log["columns"]["n_eff"] == effective
     assert detect_columns(path)[1]["n_eff"] == effective
@@ -269,6 +271,25 @@ def test_effective_n_column_wins_over_total_n(tmp_path, jit, total, effective):
     alone = read_sumstats(only)
     np.testing.assert_array_equal(alone.n_eff, [100000, 99000])
     assert alone.parse_log["n_eff_source"] == f"column:{total.lower()}"
+
+
+def test_covidhgi_effective_n_is_put_on_the_balanced_scale(tmp_path, jit):
+    # R7 stores floor(sum_i a_i b_i / (a_i + b_i)) over cohorts; the balanced
+    # case-control N_eff of the same cohorts is four times that.
+    cohorts = [(1200, 30000), (450, 9000), (3000, 52000)]
+    stored = int(sum(a * b / (a + b) for a, b in cohorts))
+    path = _write(tmp_path, "SNP\trsid\t#CHR\tPOS\tREF\tALT\t"
+                  "all_inv_var_meta_beta\tall_inv_var_meta_sebeta\t"
+                  "all_inv_var_meta_effective\n"
+                  f"1:100:A:G\trs1\t1\t100\tA\tG\t0.1\t0.02\t{stored}\n")
+    ss = read_sumstats(path)
+    assert ss.n_eff[0] == 4 * stored
+    assert ss.n_eff[0] == pytest.approx(
+        sum(n_eff_case_control(a, b) for a, b in cohorts), abs=4)
+    assert ss.parse_log["n_eff_scale"]["factor"] == 4
+    assert inspect_columns(path)["n_scale"] == 4
+    # A caller's scalar N is never rescaled.
+    assert read_sumstats(path, n_eff=5000).n_eff[0] == 5000
 
 
 @pytest.mark.parametrize("header,values,name", [
@@ -468,3 +489,40 @@ def test_metal_markername_supplies_coordinates(tmp_path, jit):
     assert ss.parse_log["coords_from_id"] == 2
     assert list(np.asarray(ss.id, dtype=object))[0] == "10:100000625:SNP"
     assert list(np.asarray(ss.ea, dtype=object))[:1] == ["A"]
+
+
+def test_partial_harmonised_header_never_mixes_allele_sets(tmp_path, jit):
+    # Submitted A/G with a harmonised effect allele and hm_beta but no
+    # hm_other_allele: no complete directional set, so nothing is guessed.
+    path = _write(tmp_path, "variant_id\tchromosome\tbase_pair_location\t"
+                  "other_allele\thm_effect_allele\thm_beta\tstandard_error\tn\n"
+                  "rs1\t1\t100\tA\tG\t0.2\t0.01\t1000\n")
+    with pytest.raises(ValueError, match="hm_other_allele are ignored"):
+        read_sumstats(path)
+    info = inspect_columns(path)
+    assert "gwas_catalog_partial_harmonised" in info["layout"]
+    # An explicit mapping still wins.
+    ss = read_sumstats(path, ea="hm_effect_allele", beta="hm_beta")
+    assert ss.ea[0] == "G" and ss.oa[0] == "A" and ss.beta[0] == 0.2
+
+
+def test_unusable_p_falls_back_to_log10p(tmp_path, jit):
+    path = _write(tmp_path, "SNP\tA1\tA2\tBETA\tP\tLOG10P\tN\n"
+                  "rs1\tA\tG\t0.1\t0\t500\t1000\n"
+                  "rs2\tA\tG\t0.1\tNA\t2\t1000\n"
+                  "rs3\tA\tG\t0.1\t0.01\t9\t1000\n")
+    ss = read_sumstats(path)
+    from allelign.sumstats import _z_from_log10p, _two_sided_z
+    assert ss.se[0] == pytest.approx(0.1 / _z_from_log10p("500"))
+    assert ss.se[1] == pytest.approx(0.1 / _z_from_log10p("2"))
+    assert ss.se[2] == pytest.approx(0.1 / _two_sided_z("0.01"))
+    assert ss.parse_log["n_se_from_pval"] == 3
+
+
+def test_packed_coordinates_are_found_after_the_first_hundred_ids(tmp_path, jit):
+    rows = "".join(f"rs{i}\tA\tG\t0.1\t0.01\t1000\n" for i in range(100))
+    path = _write(tmp_path, "SNP\tA1\tA2\tBETA\tSE\tN\n" + rows
+                  + "1:101\tA\tG\t0.1\t0.01\t1000\n")
+    ss = read_sumstats(path)
+    assert ss.pos[100] == 101 and ss.chrom[100] == "1"
+    assert ss.parse_log["coords_from_id"] == 1

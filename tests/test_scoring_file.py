@@ -192,3 +192,18 @@ def test_inferred_other_allele_is_a_row_wise_fallback(tmp_path):
 def test_scoring_file_id_from_filename():
     assert scoring_file_id("/x/PGS000123_hmPOS_GRCh37.txt.gz") == "PGS000123"
     assert scoring_file_id("my_scores.txt") == "my_scores"
+
+
+def test_dosage_specific_rows_are_not_read_as_additive(tmp_path):
+    from allelign.weights import read_scoring_file
+    path = tmp_path / "PGS1.txt"
+    path.write_text("rsID\teffect_allele\tother_allele\teffect_weight\t"
+                    "dosage_0_weight\tdosage_1_weight\tdosage_2_weight\n"
+                    "rs1\tA\tG\t0.2\t0\t0.2\t1.1\n"
+                    "rs2\tC\tT\t0.3\t\t\t\n"
+                    "rs3\tC\tT\t0.4\tNA\tNA\tNA\n")
+    sf = read_scoring_file(path)
+    assert sf.id.tolist() == ["rs2", "rs3"]
+    assert sf.log["n_dosage_specific"] == 1 and sf.log["n_non_additive"] == 1
+    kept = read_scoring_file(path, drop_non_additive=False)
+    assert kept.id.tolist() == ["rs1", "rs2", "rs3"]

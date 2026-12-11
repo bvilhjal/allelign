@@ -135,6 +135,12 @@ def cmd_align(args):
         # table was asked for; otherwise the harmonize log has the counts.
         status[rows] = np.where(status[rows] == 0, sub_status, status[rows])
     log["harmonize"] = h.log
+    automatic_lift = h.log.get("liftover") or {}
+    if automatic_lift.get("applied"):
+        # The aligned rows carry the reference's coordinates, whatever the
+        # declared sumstats build said.
+        build.update(output=automatic_lift["target"], status="lifted",
+                     lifted_from=automatic_lift["source"])
     coverage = reference_coverage(sub, ref, h)
     log["coverage"] = coverage
     message = coverage_message(coverage, label=str(args.sumstats))

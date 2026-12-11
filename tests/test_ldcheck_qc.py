@@ -862,3 +862,71 @@ def test_dense_float_window_matches_the_float32_ld_values():
     local = np.array([1, 3, 6])
     expected = R.astype(np.float32)[np.ix_(local, local)].astype(np.float64)
     np.testing.assert_array_equal(_window_ld(R, local), expected)
+
+
+def test_int8_genotype_ld_is_stored_as_127r_and_validated():
+    rng = np.random.default_rng(2)
+    G = rng.integers(0, 3, (300, 20)).astype(np.int8)
+    G[:, 1] = G[:, 0]
+    (R32, idx), = ld_blocks_from_genotypes(G, [20])
+    (R8, _), = ld_blocks_from_genotypes(G, [20], dtype=np.int8)
+    assert R8.dtype == np.int8 and np.all(np.diagonal(R8) == 127)
+    np.testing.assert_array_equal(R8, np.rint(R32.astype(np.float64) * 127))
+    assert R8[0, 1] == 127
+    with pytest.raises(ValueError, match="cannot hold correlations"):
+        ld_blocks_from_genotypes(G, [20], dtype=np.int16)
+    # A plain cast leaves a diagonal of 1 and zeros elsewhere: refused.
+    z = rng.standard_normal(20)
+    with pytest.raises(ValueError, match="diagonal must equal 127"):
+        ld_consistency_screen([(R32.astype(np.int8), idx)], z)
+    with pytest.warns(RuntimeWarning, match="tested 0 of 20"):
+        ld_consistency_screen([(R8, idx)], z)
+
+
+def test_impute_n_eff_ignores_allele_coding_and_row_order():
+    # Two groups at the same frequencies; recoding one group's counted allele
+    # must not move either estimate.
+    rng = np.random.default_rng(0)
+    f = np.repeat(rng.uniform(0.05, 0.5, 10_000), 2)
+    n = np.tile([20_000.0, 50_000.0], 10_000)
+    se = 1 / np.sqrt(n * 2 * f * (1 - f))
+    base, _ = impute_n_eff(se, f, 50_000.0)
+    recoded = np.where(n == 50_000, 1 - f, f)
+    other, _ = impute_n_eff(se, recoded, 50_000.0)
+    np.testing.assert_allclose(other, base, rtol=1e-9)
+    np.testing.assert_allclose(base, n, rtol=1e-6)
+    # Tied frequencies share one bin, so ordering rows by N changes nothing.
+    f = np.full(500, 0.25)
+    n = np.tile([20_000.0, 50_000.0], 250)
+    se = 1 / np.sqrt(n * 2 * f * (1 - f))
+    order = np.argsort(n, kind="stable")
+    mixed, log = impute_n_eff(se, f, 50_000.0)
+    grouped, _ = impute_n_eff(se[order], f[order], 50_000.0)
+    np.testing.assert_allclose(grouped, mixed[order])
+    assert log["anchor_basis"].startswith("raw quantile (too few distinct")
+
+
+def test_impute_n_eff_zero_info_means_zero_n():
+    se = np.full(4, 0.01)
+    af = np.full(4, 0.3)
+    n_imp, log = impute_n_eff(se, af, 50_000.0,
+                              info=np.array([1.0, 1e-4, 0.0, np.nan]))
+    assert n_imp[0] == pytest.approx(50_000.0)
+    assert n_imp[1] == pytest.approx(5.0)
+    assert n_imp[2] == 0.0
+    assert n_imp[3] == pytest.approx(50_000.0)
+    assert log["n_info_unusable"] == 1
+
+
+def test_missing_identifier_tokens_are_not_duplicates():
+    from allelign.sumstats import Sumstats
+    n = 4
+    ss = Sumstats(id=np.array(["NA", "NA", "rs3", "."], dtype=object),
+                  chrom=np.array(["1"] * n, dtype=object),
+                  pos=np.array([100, 200, 300, 400]),
+                  ea=np.array(["A"] * n, dtype=object),
+                  oa=np.array(["G"] * n, dtype=object),
+                  beta=np.full(n, 0.1), se=np.full(n, 0.01),
+                  n_eff=np.full(n, 1e4), eaf=np.full(n, 0.3), info=np.ones(n))
+    keep, log = qc_sumstats(ss)[:2]
+    assert keep.all() and log["n_drop_duplicate"] == 0

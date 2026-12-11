@@ -8,7 +8,7 @@ import pytest
 from allelign import (Bed, chromosome_blocks, ld_blocks_from_genotypes,
                       ld_consistency_screen, ld_consistency_screen_genotypes)
 from allelign.cli import main
-from allelign.genotypes import _block_seed
+from allelign.genotypes import _block_seed, read_sample_list
 
 
 def _pack(G):
@@ -180,6 +180,31 @@ def test_cli_ld_screen_needs_a_bed_reference(tmp_path, capsys):
     assert main(["align", str(gwas), "--reference", str(pvar), "-o",
                  str(tmp_path / "o.tsv"), "--ld-screen"]) == 2
     assert "PLINK 1" in capsys.readouterr().err
+
+
+def test_keep_file_pairs_match_family_and_individual(tmp_path):
+    # PLINK reads a two-column keep file as FID IID. The same IIDs in two
+    # families must not merge: asking for family A keeps family A only.
+    rng = np.random.default_rng(5)
+    G = rng.integers(0, 3, (8, 3)).astype(np.int8)
+    prefix = _fileset(tmp_path, G)
+    with open(prefix.with_suffix(".fam"), "w") as fh:
+        for i in range(8):
+            fh.write(f"{'AB'[i // 4]}\tp{i % 4}\t0\t0\t0\t-9\n")
+    keep = tmp_path / "keep.txt"
+    keep.write_text("A p0\nA p1\nA p2\nA p3\n")
+    samples = read_sample_list(keep)
+    assert samples == [("A", "p0"), ("A", "p1"), ("A", "p2"), ("A", "p3")]
+    bed = Bed(prefix, samples=samples)
+    assert bed.n_samples == 4
+    np.testing.assert_array_equal(bed.read(), G[:4])
+    np.testing.assert_array_equal(
+        Bed(prefix, samples=np.array([["B", "p1"]])).read(), G[[5]])
+    # A bare IID that names two families is ambiguous.
+    with pytest.raises(ValueError, match="more than one family"):
+        Bed(prefix, samples=["p0"])
+    with pytest.warns(RuntimeWarning, match="1 requested samples"):
+        Bed(prefix, samples=[("A", "p0"), ("C", "p0")])
 
 
 def test_bed_sample_selection_by_iid_index_or_mask(tmp_path):
