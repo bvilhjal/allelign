@@ -222,3 +222,71 @@ def test_bed_sample_selection_by_iid_index_or_mask(tmp_path):
         Bed(prefix, samples=["i1", "nobody"])
     with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match="keeps no samples"):
         Bed(prefix, samples=["nobody"])
+
+
+def _raw_fileset(tmp_path, raw, n, name="raw"):
+    """A fileset whose .bed body is ``raw`` byte for byte, padding bits included."""
+    m = raw.shape[0]
+    prefix = tmp_path / name
+    prefix.with_suffix(".bed").write_bytes(b"\x6c\x1b\x01" + raw.tobytes())
+    prefix.with_suffix(".bim").write_text(
+        "".join(f"1\trs{j}\t0\t{j + 1}\tA\tG\n" for j in range(m)))
+    prefix.with_suffix(".fam").write_text(
+        "".join(f"f{i}\ti{i}\t0\t0\t0\t-9\n" for i in range(n)))
+    return prefix
+
+
+def _scalar_decode(raw, n, rows, cols):
+    """Reference decoder, one call at a time: A1 counts, -1 for missing."""
+    count = {0b00: 2, 0b01: -1, 0b10: 1, 0b11: 0}
+    out = np.empty((len(rows), len(cols)), dtype=np.int8)
+    for a, i in enumerate(rows):
+        assert 0 <= i < n
+        for b, j in enumerate(cols):
+            out[a, b] = count[(int(raw[j, i // 4]) >> (2 * (i % 4))) & 3]
+    return out
+
+
+@pytest.mark.parametrize("n", list(range(1, 18)) + [1031])
+def test_bed_read_matches_a_scalar_decoder_on_every_byte(tmp_path, n):
+    # Random bytes, so padding bits are arbitrary; the final byte runs through
+    # all 256 patterns across the variants.
+    rng = np.random.default_rng(n)
+    stride = (n + 3) // 4
+    raw = rng.integers(0, 256, (256, stride), dtype=np.uint8)
+    raw[:, -1] = rng.permutation(256)
+    prefix = _raw_fileset(tmp_path, raw, n)
+    m = raw.shape[0]
+    every = np.arange(m)
+    picks = [None, [], every[::-1], rng.integers(0, m, 40), np.sort(rng.choice(m, 9, replace=False))]
+    ints = rng.integers(0, n, max(1, (2 * n) // 3))          # unsorted, repeated
+    mask = rng.random(n) < 0.5
+    mask[rng.integers(n)] = True
+    selections = [(None, np.arange(n)), (ints, np.unique(ints)), (mask, np.flatnonzero(mask)),
+                  ([f"i{i}" for i in ints[::-1]], np.unique(ints)), (np.arange(n)[::-1], np.arange(n))]
+    for samples, rows in selections:
+        bed = Bed(prefix, samples=samples)
+        for pick in picks:
+            cols = every if pick is None else np.asarray(pick, dtype=np.int64)
+            got = bed.read(pick)
+            want = _scalar_decode(raw, n, rows, cols)
+            assert got.dtype == np.int8 and got.flags.c_contiguous and got.shape == want.shape
+            assert got.tobytes() == want.tobytes()
+
+
+def test_bed_read_of_a_sample_subset_never_decodes_unselected_samples(tmp_path):
+    import tracemalloc
+    n, m = 8000, 256
+    rng = np.random.default_rng(0)
+    raw = rng.integers(0, 256, (m, (n + 3) // 4), dtype=np.uint8)
+    bed = Bed(_raw_fileset(tmp_path, raw, n), samples=np.arange(0, n, 80))
+    bed.read([0])
+    tracemalloc.start()
+    try:
+        got = bed.read()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    np.testing.assert_array_equal(got, _scalar_decode(raw, n, np.arange(0, n, 80), np.arange(m)))
+    # The packed rows must be read; a decoded copy of every sample is four times their size.
+    assert peak < 1.5 * raw.nbytes

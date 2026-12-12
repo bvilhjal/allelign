@@ -25,6 +25,13 @@ Fixes from the 2026-12-11 methods and code review
   effect to the wrong allele. Explicit mappings still win.
 - `parse_log["source"]["sha256"]` is now `sha256_at_fetch`: the cached file is
   not re-hashed.
+- **`Bed.read` decodes only the selected samples.** With `samples=`, each
+  selected sample's two-bit code is read from its byte, 256 samples at a
+  time, instead of decoding every sample first; a whole-panel read looks up
+  four calls per byte at once, and the packed rows are read in place. The
+  result is byte-identical; reading 500 of 50,000 samples at 1,024 variants
+  traced a 13.3 MiB peak instead of 73.7 MiB
+  (`outputs/reviews/family/2026-12-12-kernel-fixes/`).
 
 ### Fixed
 

@@ -24,6 +24,9 @@ _MAGIC = b"\x6c\x1b\x01"                 # PLINK 1, variant-major
 # 10 het, 11 hom A2. Sample k of a byte sits in bits 2k..2k+1.
 _CODE_TO_COUNT = np.array([2, -1, 1, 0], dtype=np.int8)
 _BYTE_TO_COUNTS = _CODE_TO_COUNT[(np.arange(256)[:, None] >> (2 * np.arange(4))) & 3]
+# The same table as one word per byte: a whole-panel read is one gather per
+# byte, viewed back as four int8 counts.
+_BYTE_TO_WORD = np.ascontiguousarray(_BYTE_TO_COUNTS).view(np.uint32).reshape(256)
 
 
 def _prefix(path):
@@ -120,16 +123,24 @@ class Bed:
                     continue
                 fh.seek(3 + int(idx[start]) * self._stride)
                 count = int(stop - start) * self._stride
-                chunk = np.fromfile(fh, dtype=np.uint8, count=count)
-                if chunk.size != count:
+                if fh.readinto(raw[start:stop].reshape(-1)) != count:
                     raise ValueError(f"{self.path}: truncated genotype data")
-                raw[start:stop] = chunk.reshape(-1, self._stride)
                 start = stop
-        counts = _BYTE_TO_COUNTS[raw].reshape(idx.size, 4 * self._stride)
-        counts = counts[:, :self._n_fam]
-        if self._rows is not None:
-            counts = counts[:, self._rows]
-        return np.ascontiguousarray(counts.T)
+        if self._rows is None:
+            counts = _BYTE_TO_WORD[raw].view(np.int8)[:, :self._n_fam]
+            return np.ascontiguousarray(counts.T)
+        # Decode only the selected samples' two-bit codes, 256 samples at a
+        # time, so no decoded matrix of the unselected samples is built.
+        rows = self._rows
+        byte = rows >> 2
+        shift = ((rows & 3) << 1).astype(np.uint8)
+        out = np.empty((rows.size, idx.size), dtype=np.int8)
+        for t in range(0, rows.size, 256):
+            codes = raw[:, byte[t:t + 256]]
+            codes >>= shift[t:t + 256]
+            codes &= 3
+            out[t:t + 256] = _CODE_TO_COUNT[codes].T
+        return out
 
     def _sample_rows(self, samples, n_fam, prefix):
         if samples is None:
