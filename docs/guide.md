@@ -59,12 +59,14 @@ Table 1 gives the layout-specific rules.
 Use `inspect_columns(path)` (or `allelign inspect`) to check the mapping
 before a long read. Override a field by column name or zero-based index,
 e.g. `read_sumstats(path, ea="A1", beta=6)`. Files are split on tabs, commas
-or whitespace, with no CSV quoting: a comma inside a field shifts later
-columns.
+or whitespace. A tab- or comma-delimited line that contains double quotes is
+read as CSV, so R's `write.csv` and `write.table` output reads as written and a
+quoted field may hold the delimiter.
 
 - **Effects.** An OR column becomes `beta = log(OR)`. A missing SE is recovered as `|beta| / z`, with z from the p-value or, where that is unusable (0 after underflow, 1, missing), from `-log10 p`; tiny p-values are handled in log space. A BETA column that looks like odds ratios (almost all positive, centred near 1) warns, but nothing is inferred.
 - **Frequencies.** Only effect-allele frequencies are mapped automatically. MAF is not, because it does not say which allele it counts.
-- **Missing values.** A blank or non-numeric position becomes 0 (missing). Empty lines are skipped.
+- **Missing values.** A blank, non-numeric, fractional or out-of-range position becomes 0 (missing). Empty lines are skipped.
+- **Cells.** Allele cells are stripped of spaces and upper-cased. A chromosome written as an integral float (`1.0`, `chr1.0`) reads as the integer.
 - **Association tests.** With a `TEST` column, only `ADD` and REGENIE's
   covariate-adjusted marginal `ADD-CONDTL` are read. Covariate, interaction,
   non-additive, blank and unknown tests are dropped with a warning.

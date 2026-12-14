@@ -133,15 +133,16 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
         _st.mark(status, _st.LOW_N, bad)
         keep &= ~bad
 
-    if np.any(np.isfinite(eaf)):
+    # Missing (NaN) skips a check; an infinite value fails it.
+    if not np.all(np.isnan(eaf)):
         maf = np.minimum(eaf, 1 - eaf)
-        bad = np.isfinite(eaf) & (maf < min_maf)
+        bad = np.isinf(eaf) | (np.isfinite(eaf) & (maf < min_maf))
         log["n_drop_lowMAF"] = int((keep & bad).sum())
         _st.mark(status, _st.LOW_MAF, bad)
         keep &= ~bad
 
-    if np.any(np.isfinite(info)):
-        bad = np.isfinite(info) & (info < min_info)
+    if not np.all(np.isnan(info)):
+        bad = np.isinf(info) | (np.isfinite(info) & (info < min_info))
         log["n_drop_lowINFO"] = int((keep & bad).sum())
         _st.mark(status, _st.LOW_INFO, bad)
         keep &= ~bad

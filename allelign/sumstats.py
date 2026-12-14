@@ -39,6 +39,7 @@ above are documented differences.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
 from itertools import islice
 import json
@@ -220,7 +221,21 @@ def _read_header(fh):
     """``(delimiter, header columns)`` from the first line of ``fh``."""
     first = fh.readline().rstrip("\r\n")
     delim = _sniff_delimiter(first)
-    return delim, (first.split(delim) if delim else first.split())
+    return delim, _split_fields(first, delim)
+
+
+def _split_fields(line, delim):
+    """Fields of one line; a delimited line with quotes is read as CSV.
+
+    R's ``write.csv`` and ``write.table`` quote the header and character
+    columns, so ``"rs1"`` must read as ``rs1`` (and a quoted field may hold
+    the delimiter). Unquoted lines keep the plain split.
+    """
+    if delim is None:
+        return line.split()
+    if '"' in line:
+        return next(csv.reader([line], delimiter=delim))
+    return line.split(delim)
 
 
 def _build_colmap(header, overrides):
@@ -794,6 +809,22 @@ def _case_control_n(nca, nco):
 _BLOCK_CHARS = 1 << 22
 _JIT_MIN_CHARS = 1 << 21
 _INT64_LIMIT = float(2 ** 63)
+
+
+def _usable_position(posf):
+    """Mask of positions that are finite, integral and inside int64.
+
+    Anything else is missing (0), like ``NA``: a fractional ``10001.9`` is a
+    corrupt coordinate, not locus 10001.
+    """
+    with np.errstate(invalid="ignore"):
+        return (np.isfinite(posf) & (np.floor(posf) == posf)
+                & (np.abs(posf) < _INT64_LIMIT))
+
+
+def _position(value):
+    return (int(value) if math.isfinite(value) and value.is_integer()
+            and abs(value) < _INT64_LIMIT else 0)
 _POW10 = np.array([float(10 ** k) for k in range(23)])   # all exact doubles
 
 
@@ -1003,7 +1034,7 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
 
     def block(text):
         if (len(text) < _JIT_MIN_CHARS or not text.endswith("\n")
-                or not text.isascii()):
+                or not text.isascii() or '"' in text):
             return reference(text)
         b = np.frombuffer(text.encode("ascii"), dtype=np.uint8)
         first_line = text[:text.index("\n")]
@@ -1104,11 +1135,7 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
                     n_se_from_p += 1
         if i_pos is not None:
             posf = floats(i_pos)
-            fin = np.isfinite(posf)
-            if ((posf[fin] >= _INT64_LIMIT)
-                    | (posf[fin] < -_INT64_LIMIT)).any():
-                raise OverflowError("position outside int64")
-            pos = np.where(fin, posf, 0.0).astype(np.int64)
+            pos = np.where(_usable_position(posf), posf, 0.0).astype(np.int64)
         else:
             pos = np.zeros(m, dtype=np.int64)
 
@@ -1126,7 +1153,7 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
             return pool(t, t)
 
         def allele(t):
-            t = t.upper()
+            t = t.strip().upper()
             return pool(t, t)
 
         return Sumstats(
@@ -1220,7 +1247,7 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
         if not raw:
             continue
         n_input += 1
-        f = raw.split(delim) if delim else raw.split()
+        f = _split_fields(raw, delim)
         if len(f) < nfields:                 # pad once, not per field
             f = f + [""] * (nfields - len(f))
         if i_test is not None and f[i_test].strip().upper() not in _ADDITIVE_TESTS:
@@ -1265,22 +1292,20 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
                     norm = variant_chroms[c] = normalize_chrom(c)
                 chrom_add(pool(norm, norm))
             if i_pos is None:
-                pos_v = _to_float(p_tok)
-                pos_add(int(pos_v) if isfinite(pos_v) else 0)
-            ea = alt.upper()
-            oa = ref.upper()
+                pos_add(_position(_to_float(p_tok)))
+            ea = alt.strip().upper()
+            oa = ref.strip().upper()
         else:
-            ea = f[i_ea].upper()
-            oa = f[i_oa].upper()
+            ea = f[i_ea].strip().upper()
+            oa = f[i_oa].strip().upper()
             if i_alt is not None and ea == oa:
-                oa = f[i_alt].upper()
+                oa = f[i_alt].strip().upper()
         if i_var is None or i_chrom is not None:
             c = str(f[i_chrom]) if i_chrom is not None else ""
             chrom_add(pool(c, c))
         if i_var is None or i_pos is not None:
             # A blank / non-numeric position is missing (0), not an error.
-            pos_v = _to_float(f[i_pos]) if i_pos is not None else 0.0
-            pos_add(int(pos_v) if isfinite(pos_v) else 0)
+            pos_add(_position(_to_float(f[i_pos])) if i_pos is not None else 0)
         id_add(f[i_id] if i_id is not None else "")
         ea_add(pool(ea, ea))
         oa_add(pool(oa, oa))

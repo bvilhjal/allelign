@@ -42,7 +42,8 @@ def normalize_chrom(label):
 
     Drops a ``chr`` prefix (any case) and zero padding (``01`` -> ``1``), and
     maps sex/mitochondrial codes (``23``/``25``/``XY`` -> ``X``, ``24`` -> ``Y``,
-    ``26``/``M`` -> ``MT``). A ``chr1``/``1`` or ``X``/``23`` labelling clash is
+    ``26``/``M`` -> ``MT``), and reads an integral float label (``1.0``, left
+    by a round trip through a float column) as the integer. A ``chr1``/``1`` or ``X``/``23`` labelling clash is
     one of the commonest reasons a real-data run silently matches nothing.
     Sumstats that label PAR loci ``Y`` are not supported.
     """
@@ -50,6 +51,9 @@ def normalize_chrom(label):
     if s[:3].lower() == "chr":
         s = s[3:]
     s = s.upper()
+    head, dot, tail = s.partition(".")
+    if dot and head.isdecimal() and tail and not tail.strip("0"):
+        s = head          # 1.0 from a float column round trip
     if s.isdecimal():
         s = str(int(s))
     return CHROM_ALIASES.get(s, s)

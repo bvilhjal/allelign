@@ -1062,16 +1062,17 @@ def test_jit_parser_matches_reference_loop(tmp_path, monkeypatch, delim, nl,
 
 
 @pytest.mark.numba
-def test_jit_parser_defers_errors_to_reference_loop(tmp_path, monkeypatch):
-    # An int64-overflowing position must raise exactly as the reference does.
+def test_jit_parser_matches_reference_on_out_of_range_position(tmp_path, monkeypatch):
+    # An int64-overflowing position is missing (0) on both paths, not an error.
     if _ss_mod._jit_kernels() is None:
         pytest.skip("Numba JIT unavailable")
-    monkeypatch.setattr(_ss_mod, "_JIT_MIN_CHARS", 0)
     path = _write(tmp_path, "SNP\tBP\tA1\tA2\tBETA\tN\n"
                             "rs1\t100\tA\tG\t0.1\t10\n"
                             "rs2\t1e30\tA\tG\t0.1\t10\n")
-    with pytest.raises(OverflowError):
-        read_sumstats(path)
+    ref = _read_reference(monkeypatch, path)
+    monkeypatch.setattr(_ss_mod, "_JIT_MIN_CHARS", 0)
+    _assert_identical(ref, read_sumstats(path))
+    np.testing.assert_array_equal(ref.pos, [100, 0])
 
 
 @pytest.mark.numba
@@ -1329,3 +1330,116 @@ def test_missing_identifier_tokens_never_match_by_identifier():
     np.testing.assert_array_equal(np.sort(h.var_index), [0, 1])
     np.testing.assert_array_equal(h.beta[np.argsort(h.src_index)], [0.1, 0.2])
     assert allelign.diagnose_match(ss, ref)["rsid_overlap"] == 0
+
+
+# --- 2026-12-14 SMARTpred round-2 review (U08): input shapes that read wrong ---
+
+_QUOTED = {
+    # R write.csv: header and character columns quoted.
+    "r_write_csv": ('"SNP","CHR","BP","A1","A2","BETA","SE","N"\n'
+                    '"rs1","1",100,"A","G",0.1,0.02,1000\n'
+                    '"rs2","1",200,"C","T",-0.05,0.01,1000\n'),
+    "rows_only": ('SNP,CHR,BP,A1,A2,BETA,SE,N\n'
+                  '"rs1","1","100","A","G","0.1","0.02","1000"\n'
+                  '"rs2","1","200","C","T","-0.05","0.01","1000"\n'),
+    "header_only": ('"SNP","CHR","BP","A1","A2","BETA","SE","N"\n'
+                    'rs1,1,100,A,G,0.1,0.02,1000\n'
+                    'rs2,1,200,C,T,-0.05,0.01,1000\n'),
+    # R write.table(sep="\t") quotes too.
+    "tsv": ('"SNP"\t"CHR"\t"BP"\t"A1"\t"A2"\t"BETA"\t"SE"\t"N"\n'
+            '"rs1"\t"1"\t100\t"A"\t"G"\t0.1\t0.02\t1000\n'
+            '"rs2"\t"1"\t200\t"C"\t"T"\t-0.05\t0.01\t1000\n'),
+}
+
+
+@pytest.mark.parametrize("jit", [False, True])
+@pytest.mark.parametrize("shape", sorted(_QUOTED))
+def test_quoted_delimited_files_read_like_unquoted_ones(tmp_path, monkeypatch, shape, jit):
+    if jit:
+        if _ss_mod._jit_kernels() is None:
+            pytest.skip("Numba JIT unavailable")
+        monkeypatch.setattr(_ss_mod, "_JIT_MIN_CHARS", 0)
+    else:
+        monkeypatch.setattr(_ss_mod, "_jit_kernels", lambda: None)
+    path = _write(tmp_path, _QUOTED[shape], name="ss.csv")
+    header, mapping = detect_columns(path)
+    assert header[0] == "SNP" and mapping["ea"] == "A1"
+    ss = read_sumstats(path)
+    np.testing.assert_array_equal(ss.id, ["rs1", "rs2"])
+    np.testing.assert_array_equal(ss.chrom, ["1", "1"])
+    np.testing.assert_array_equal(ss.pos, [100, 200])
+    np.testing.assert_array_equal(ss.ea, ["A", "C"])
+    np.testing.assert_allclose(ss.beta, [0.1, -0.05])
+    np.testing.assert_allclose(ss.n_eff, [1000, 1000])
+
+
+def test_quoted_field_may_hold_the_delimiter(tmp_path, monkeypatch):
+    monkeypatch.setattr(_ss_mod, "_jit_kernels", lambda: None)
+    path = _write(tmp_path, '"SNP","NOTE","A1","A2","BETA","SE","N"\n'
+                            '"rs1","x, y","A","G",0.1,0.02,1000\n', name="ss.csv")
+    ss = read_sumstats(path)
+    np.testing.assert_allclose(ss.beta, [0.1])
+    np.testing.assert_array_equal(ss.ea, ["A"])
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_space_padded_allele_cells_are_stripped(tmp_path, monkeypatch, jit):
+    if jit:
+        if _ss_mod._jit_kernels() is None:
+            pytest.skip("Numba JIT unavailable")
+        monkeypatch.setattr(_ss_mod, "_JIT_MIN_CHARS", 0)
+    else:
+        monkeypatch.setattr(_ss_mod, "_jit_kernels", lambda: None)
+    path = _write(tmp_path, "SNP\tCHR\tBP\tA1\tA2\tBETA\tSE\tN\n"
+                            "rs1\t1\t100\t a\tg \t0.1\t0.02\t1000\n"
+                            "rs2\t1\t200\tC\tT\t0.1\t0.02\t1000\n")
+    ss = read_sumstats(path)
+    np.testing.assert_array_equal(ss.ea, ["A", "C"])
+    np.testing.assert_array_equal(ss.oa, ["G", "T"])
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_fractional_or_out_of_range_position_is_missing(tmp_path, monkeypatch, jit):
+    # A corrupt coordinate must not become a plausible one (10001.9 -> 10001)
+    # nor abort the read; it is missing (0), like NA. Integral floats are fine.
+    if jit:
+        if _ss_mod._jit_kernels() is None:
+            pytest.skip("Numba JIT unavailable")
+        monkeypatch.setattr(_ss_mod, "_JIT_MIN_CHARS", 0)
+    else:
+        monkeypatch.setattr(_ss_mod, "_jit_kernels", lambda: None)
+    path = _write(tmp_path, "SNP\tCHR\tBP\tA1\tA2\tBETA\tSE\tN\n"
+                            "rs1\t1\t10001.9\tA\tG\t0.1\t0.02\t1000\n"
+                            "rs2\t1\t99999999999999999999\tA\tG\t0.1\t0.02\t1000\n"
+                            "rs3\t1\t1e5\tA\tG\t0.1\t0.02\t1000\n"
+                            "rs4\t1\t300.0\tA\tG\t0.1\t0.02\t1000\n")
+    ss = read_sumstats(path)
+    np.testing.assert_array_equal(ss.pos, [0, 0, 100000, 300])
+
+
+def test_integral_float_chromosome_labels_normalise():
+    from allelign.alleles import normalize_chrom
+    assert normalize_chrom("1.0") == "1"
+    assert normalize_chrom("chr1.0") == "1"
+    assert normalize_chrom("23.0") == "X"
+    assert normalize_chrom("1.5") == "1.5"
+    assert normalize_chrom("6_cox_hap2") == "6_COX_HAP2"
+
+
+def test_infinite_eaf_and_info_fail_their_floors():
+    from allelign import qc_sumstats
+    n = 4
+    ss = Sumstats(id=np.array([f"rs{i}" for i in range(n)], dtype=object),
+                  chrom=np.array(["1"] * n, dtype=object),
+                  pos=np.arange(1, n + 1, dtype=np.int64) * 100,
+                  ea=np.array(["A"] * n, dtype=object), oa=np.array(["G"] * n, dtype=object),
+                  beta=np.full(n, 0.1), se=np.full(n, 0.02), n_eff=np.full(n, 1000.0),
+                  eaf=np.array([0.3, np.inf, 0.3, np.nan]),
+                  info=np.array([0.9, 0.9, np.inf, np.nan]))
+    keep, log = qc_sumstats(ss)
+    assert keep.tolist() == [True, False, False, True]
+    assert log["n_drop_lowMAF"] == 1 and log["n_drop_lowINFO"] == 1
+    # All-infinite columns are still checked, not skipped as "no EAF".
+    ss.eaf = np.full(n, np.inf)
+    ss.info = np.full(n, np.nan)
+    assert not qc_sumstats(ss)[0].any()

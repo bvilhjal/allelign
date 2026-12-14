@@ -4,6 +4,28 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+Fixes from the 2026-12-14 SMARTpred round-2 review, which reads its inputs
+through allelign (`outputs/reviews/SMARTpred/2026-12-14-round2/`, unit U08).
+
+### Fixed
+
+- **Quoted CSV and TSV read.** R's `write.csv` and `write.table` quote the
+  header and character columns. The header read as `"SNP"`, so no allele
+  column was found, and quoted rows read `beta` as NaN, so QC dropped them all.
+  A delimited line with double quotes is now parsed as CSV on both the Python
+  and the compiled path; unquoted files take the same path as before.
+- **Space-padded allele cells.** `" a"` read as `" A"` and every such row
+  failed alignment as an allele mismatch. Allele cells are now stripped.
+- **Infinite EAF and INFO.** `inf` passed both floors, since the checks
+  only looked at finite values. An infinite value now fails its floor; NaN
+  still skips the check.
+- **Chromosome `1.0`.** A CHR column that went through a float round trip
+  (`1.0`, `chr1.0`) matched nothing by position. `normalize_chrom` reads an
+  integral float label as the integer.
+- **Fractional and huge positions.** `10001.9` was truncated to locus 10001,
+  and a position beyond int64 raised a bare `OverflowError`. Both now read as
+  missing (0), like `NA`, on both parser paths.
+
 Fixes from the 2026-12-11 methods and code review
 (`outputs/reviews/allelign/2026-12-11-methods-code/`).
 
