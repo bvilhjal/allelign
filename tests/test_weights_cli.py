@@ -552,3 +552,65 @@ def test_cli_lifts_a_declared_build_mismatch(tmp_path, monkeypatch):
     log = json.loads((tmp_path / "aligned.tsv.log.json").read_text())
     assert log["build"]["status"] == "lifted" and log["build"]["output"] == "GRCh37"
     assert log["liftover"]["n_lifted"] == 2 and log["liftover"]["n_unmapped"] == 1
+
+
+def test_chunked_writer_matches_a_row_at_a_time_reference(tmp_path):
+    from allelign.weights import write_weights
+    rng = np.random.default_rng(31)
+    n = 65536 + 3                                   # crosses one chunk boundary
+    cols = dict(id=np.array([f"rs{i}" for i in rng.integers(1, 10**9, n)]),
+                chrom=rng.integers(1, 23, n), pos=rng.integers(1, 10**8, n),
+                effect_allele=np.array(list("ACGT"), dtype=object)[rng.integers(0, 4, n)],
+                other_allele=np.array(["C", "<DEL>", "é", "AT"])[rng.integers(0, 4, n)],
+                weight=rng.normal(0, 1e-3, n).astype(np.float32))
+    af, sd = rng.uniform(.01, .99, n), rng.uniform(.1, .7, n).astype(np.float32)
+    for scale in (False, True):
+        extra = dict(af=af, sd=sd, sd_source="hwe") if scale else {}
+        path = write_weights(tmp_path / f"w{scale}.tsv", **cols, **extra)
+        lines = ["ID\tCHR\tPOS\tA1\tA2\tWEIGHT" + ("\tAF_REF\tSD_REF\tSD_SOURCE" if scale else "")]
+        for i in range(n):
+            row = (f"{cols['id'][i]}\t{cols['chrom'][i]}\t{cols['pos'][i]}\t{cols['effect_allele'][i]}"
+                   f"\t{cols['other_allele'][i]}\t{float(cols['weight'][i])!r}")
+            lines.append(row + (f"\t{float(af[i])!r}\t{float(sd[i])!r}\thwe" if scale else ""))
+        assert open(path, encoding="utf-8").read() == "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("values", [
+    ["rs1", "rs22", "x"], [" rs1", "rs2"], ["rs1\t", "rs2"], ["rs 1", "rs2"], ["", "rs2"],
+    ["  ", "rs2"], ["rs1\x1f", "rs2"], ["rs1 ", "rs2"], ["rsé", "rs2 "], ["\x1crs1", "rs2"]])
+def test_clean_string_column_is_numpy_strip(values):
+    from allelign.weights import _clean_string_column
+    column = np.array(values)
+    cleaned = _clean_string_column(column)
+    np.testing.assert_array_equal(cleaned, np.char.strip(column))
+    if np.array_equal(np.char.strip(column), column) and "" not in values and max(map(ord, "".join(values))) < 128:
+        assert cleaned is column                     # a clean ASCII column is not copied
+
+
+def test_id_index_behaves_like_the_dict_of_row_lists():
+    from allelign import variant_indices
+    ids = np.array(["rs1", "rs2", "rs1", "", ".", "rs3", "rs1", "NA"], dtype=object)
+    alt = np.array(["a1", "rs2", "a3", "a4", "rs9", "rs1", "", "a8"], dtype=object)
+
+    def table(alternate):
+        m = len(ids)
+        return Variants(chrom=np.array(["1"] * m, dtype=object), id=ids, pos=np.arange(m),
+                        a1=np.array(["A"] * m, dtype=object), a2=np.array(["G"] * m, dtype=object),
+                        alternate_id=alternate).freeze()
+
+    plain = variant_indices(table(None))[1]
+    assert plain == {"rs1": [0, 2, 6], "rs2": [1], "rs3": [5]}
+    assert dict(plain.items()) == dict(plain) and list(plain) == ["rs1", "rs2", "rs3"]
+    assert list(plain.values()) == [[0, 2, 6], [1], [5]] and list(plain.keys()) == list(plain)
+    assert plain["rs2"] == plain.get("rs2") == plain.rows("rs2") == [1] and len(plain) == 3
+    assert plain.get("rs4") is None and plain.rows("rs4") is None and "rs4" not in plain
+    assert (plain.lookup("rs1"), plain.lookup("rs2"), plain.lookup("rs4")) == (-2, 1, -1)
+    with pytest.raises(KeyError):
+        plain["."]
+    both = variant_indices(table(alt))[1]
+    assert both == {"rs1": [0, 2, 5, 6], "a1": [0], "rs2": [1], "a3": [2], "a4": [3], "rs9": [4],
+                    "rs3": [5], "a8": [7]}
+    unique = variant_indices(table(None).__class__(
+        chrom=np.array(["1"] * 3, dtype=object), id=np.array(["x", "", "z"]), pos=np.arange(3),
+        a1=np.array(["A"] * 3, dtype=object), a2=np.array(["G"] * 3, dtype=object)).freeze())[1]
+    assert unique == {"x": [0], "z": [2]}

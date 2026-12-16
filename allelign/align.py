@@ -32,8 +32,8 @@ from __future__ import annotations
 import math
 import threading
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from itertools import repeat
 
 import numpy as np
 
@@ -118,18 +118,119 @@ def _rows(column):
     return column
 
 
+class _IdIndex(Mapping):
+    """Mapping identifier -> row(s), stored compactly.
+
+    ``variant_indices()[1]`` still behaves like the old ``dict[str, list[int]]``
+    (``by_id[key]`` returns a list, and it compares equal to that dict), but a
+    uniquely occurring identifier is stored as a plain int instead of a
+    one-element list: 2M entries cost about 110 MB less, and the build avoids
+    a per-row ``setdefault(...).append``. It is read-only.
+    """
+
+    __slots__ = ("_rows", "_multi")
+
+    def __init__(self, rows, multi=None):
+        self._rows = rows        # id -> row index, or -2 when repeated
+        self._multi = multi if multi is not None else {}
+
+    def lookup(self, key):
+        """Row index, ``-2`` for several rows, or ``-1`` when absent."""
+        return self._rows.get(key, -1)
+
+    def rows(self, key):
+        """List of row indices for ``key``, or ``None``."""
+        row = self._rows.get(key)
+        if row is None or row == -1:
+            return None
+        if row == -2:
+            return self._multi[key]
+        return [row]
+
+    def __getitem__(self, key):
+        row = self._rows[key]
+        if row == -2:
+            return self._multi[key]
+        return [row]
+
+    def get(self, key, default=None):
+        row = self._rows.get(key)
+        if row is None:
+            return default
+        if row == -2:
+            return self._multi[key]
+        return [row]
+
+    def __contains__(self, key):
+        return key in self._rows
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def keys(self):
+        return self._rows.keys()
+
+    def items(self):
+        multi = self._multi
+        return ((key, multi[key] if row == -2 else [row])
+                for key, row in self._rows.items())
+
+    def values(self):
+        multi = self._multi
+        return (multi[key] if row == -2 else [row]
+                for key, row in self._rows.items())
+
+
 def _build_id_index(variants):
     v_id = variants.id
     alternate_id = getattr(variants, "alternate_id", None)
-    by_id = {}
+    if alternate_id is None:
+        ids = v_id.tolist() if hasattr(v_id, "tolist") else list(v_id)
+        n = len(ids)
+        rows = dict(zip(ids, range(n)))
+        if len(rows) == n:
+            # Unique fast path: no identifier repeats, so dropping the missing
+            # / falsy keys afterwards is exact. Unicode arrays can only be
+            # falsy as "" (in MISSING_IDS); other dtypes need the general test.
+            for token in MISSING_IDS:
+                rows.pop(token, None)
+            if (isinstance(v_id, np.ndarray) and v_id.dtype.kind == "U") or not any(
+                    not key for key in rows):
+                return _IdIndex(rows)
+            rows, multi = _build_id_index_loop(v_id, None)
+            return _IdIndex(rows, multi)
+        rows, multi = _build_id_index_loop(v_id, None)
+        return _IdIndex(rows, multi)
+    rows, multi = _build_id_index_loop(v_id, alternate_id)
+    return _IdIndex(rows, multi)
+
+
+def _build_id_index_loop(v_id, alternate_id):
+    """Exact row-ordered build for repeated ids and ``alternate_id`` tables."""
+    rows = {}
+    multi = {}
+
+    def add(key, i):
+        row = rows.get(key)
+        if row is None:
+            rows[key] = i
+        elif row >= 0:
+            rows[key] = -2
+            multi[key] = [row, i]
+        else:
+            multi[key].append(i)
+
     for i, vid in enumerate(v_id):
         if vid and vid not in MISSING_IDS:
-            by_id.setdefault(vid, []).append(i)
+            add(vid, i)
         if alternate_id is not None:
             aid = alternate_id[i]
             if aid and aid not in MISSING_IDS and aid != vid:
-                by_id.setdefault(aid, []).append(i)
-    return by_id
+                add(aid, i)
+    return rows, multi
 
 
 _STR_TYPES = frozenset((str, np.str_))
@@ -415,11 +516,8 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
                        dtype=np.int64)[label_codes]
 
     by_id = entry[1]
-    none = (-1,)
-    id_hit = np.array(
-        [c[0] if len(c) == 1 else -2
-         for c in map(by_id.get, columns["id"], repeat(none))],
-        dtype=np.int64)
+    id_hit = np.fromiter(map(by_id.lookup, columns["id"]), dtype=np.int64,
+                         count=n)
 
     cand = np.full(n, -1, dtype=np.int64)
     multi = {}
@@ -440,7 +538,7 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
         s_id, s_chrom, raw_pos = (columns["id"], columns["chrom"],
                                   _rows(columns["raw_pos"]))
         for k in rows.tolist():
-            candidates = by_id[s_id[k]]
+            candidates = by_id.rows(s_id[k])
             hits = _coordinate_candidates(candidates, variants,
                                           s_chrom[k], raw_pos[k], memo,
                                           query_memo)
@@ -776,7 +874,7 @@ def _harmonize_rows(sumstats, variants, entry, drop_ambiguous, status=None):
     s_beta, s_se, s_n = (_rows(sumstats.beta), _rows(sumstats.se),
                          _rows(sumstats.n_eff))
     v_a1, v_a2 = variants.a1, variants.a2
-    by_id_get = by_id.get
+    by_id_rows = by_id.rows
     isfinite = math.isfinite
 
     idx, betas, ses, ns, flips, srcs = [], [], [], [], [], []
@@ -788,7 +886,7 @@ def _harmonize_rows(sumstats, variants, entry, drop_ambiguous, status=None):
 
     for k in range(len(sumstats)):
         sid = s_id[k]
-        candidates = by_id_get(sid) if sid else None
+        candidates = by_id_rows(sid) if sid else None
         if candidates:
             id_rows = candidates
             candidates = _coordinate_candidates(
@@ -943,7 +1041,7 @@ class _ReferenceLoci:
 
     def loci(self, key):
         """Distinct normalised ``(chrom, pos)`` pairs for ``key``, or ``None``."""
-        rows = self._by_id.get(key)
+        rows = self._by_id.rows(key)
         if not rows:
             return None
         return {(self._norm(self._chrom[gi]), int(self._pos[gi]))
@@ -1406,7 +1504,7 @@ def _complete_score_pairs(rows, variants, entry, incomplete):
     query_memo = {}
     for k in np.flatnonzero(incomplete).tolist():
         chrom, pos = rows.chrom[k], int(rows.pos[k])
-        candidates = by_id.get(rows.id[k])
+        candidates = by_id.rows(rows.id[k])
         if candidates:
             if len(candidates) > 1:
                 candidates = _coordinate_candidates(candidates, variants, chrom, pos,

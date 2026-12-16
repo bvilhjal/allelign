@@ -42,8 +42,43 @@ SD_SOURCES = ("empirical", "hwe")
 PGS_BUILDS = ("GRCh37", "GRCh38")
 
 
+_ASCII_WS = (9, 10, 11, 12, 13, 28, 29, 30, 31, 32)
+_ASCII_WS_TABLE = np.zeros(128, dtype=bool)
+_ASCII_WS_TABLE[list(_ASCII_WS)] = True
+
+
+def _clean_string_column(values):
+    """``np.char.strip`` without copying a clean ``<U`` column."""
+    if values.dtype.kind == "U":
+        width = values.dtype.itemsize // 4
+        if width and values.size and values.flags.c_contiguous:
+            codes = values.view(np.uint32).reshape(values.size, width)
+            if int(codes.max()) <= 127:
+                # ASCII: Python str.strip() removes exactly these code points
+                # (and NUL padding ends a fixed-width element).  Checking the
+                # first and last non-padding code sees the same rows without
+                # allocating a stripped copy.
+                n = codes.shape[0]
+                bad = False
+                step = 1 << 20
+                for lo in range(0, n, step):
+                    c = codes[lo:lo + step]
+                    nz = c != 0
+                    has = nz.any(axis=1)
+                    last = width - 1 - np.argmax(nz[:, ::-1], axis=1)
+                    rows = np.arange(c.shape[0])
+                    if (np.any(~has)
+                            or np.any(_ASCII_WS_TABLE[c[:, 0]])
+                            or np.any(_ASCII_WS_TABLE[c[rows, last]])):
+                        bad = True
+                        break
+                if not bad:
+                    return values
+    return np.char.strip(values)
+
+
 def _validate_columns(*, id, chrom, pos, effect_allele, other_allele, weight,
-                      af=None, sd=None):
+                      af=None, sd=None, object_strings=True):
     """Validate and normalise the parallel arrays of a weights table."""
     named = {"id": id, "chrom": chrom, "pos": pos,
              "effect_allele": effect_allele, "other_allele": other_allele,
@@ -65,10 +100,12 @@ def _validate_columns(*, id, chrom, pos, effect_allele, other_allele, weight,
         values = arrays[name]
         if values.dtype == object and any(value is None for value in values):
             raise ValueError(f"{name} must not contain missing or empty values")
-        stripped = np.char.strip(values.astype(str))
+        stripped = _clean_string_column(
+            values if values.dtype.kind == "U" else values.astype(str))
         if np.any(stripped == ""):
             raise ValueError(f"{name} must not contain missing or empty values")
-        arrays[name] = np.asarray(stripped, dtype=object)
+        arrays[name] = (np.asarray(stripped, dtype=object)
+                        if object_strings else stripped)
     try:
         pos_float = np.asarray(arrays["pos"], dtype=float)
     except (TypeError, ValueError) as exc:
@@ -151,23 +188,49 @@ def write_weights(path, *, id, chrom, pos, effect_allele, other_allele, weight,
             f"sd_source must be one of {SD_SOURCES}, got {sd_source!r}")
     cols = _validate_columns(
         id=id, chrom=chrom, pos=pos, effect_allele=effect_allele,
-        other_allele=other_allele, weight=weight, af=af, sd=sd)
+        other_allele=other_allele, weight=weight, af=af, sd=sd,
+        object_strings=False)
     have_scale = cols["af"] is not None
+    ids = cols["id"]
+    chroms = cols["chrom"]
+    positions = cols["pos"]
+    a1s = cols["effect_allele"]
+    a2s = cols["other_allele"]
+    weights = cols["weight"]
+    if have_scale:
+        afs = cols["af"]
+        sds = cols["sd"]
+        header = ("ID\tCHR\tPOS\tA1\tA2\tWEIGHT"
+                  "\tAF_REF\tSD_REF\tSD_SOURCE\n")
+    else:
+        header = "ID\tCHR\tPOS\tA1\tA2\tWEIGHT\n"
+    n = len(ids)
+    # Convert, format and write one bounded chunk at a time: the exact same
+    # bytes as the row-at-a-time f-string loop, without a full-file Python
+    # list of every column and with one write per chunk.
     with atomic_text(path) as fh:
-        fh.write("ID\tCHR\tPOS\tA1\tA2\tWEIGHT"
-                 + ("\tAF_REF\tSD_REF\tSD_SOURCE\n" if have_scale else "\n"))
-        out_cols = [cols["id"], cols["chrom"], cols["pos"],
-                    cols["effect_allele"], cols["other_allele"], cols["weight"]]
-        if have_scale:
-            out_cols += [cols["af"], cols["sd"]]
-        for row in zip(*out_cols):
+        fh.write(header)
+        step = 65536
+        for start in range(0, n, step):
+            stop = min(n, start + step)
+            vids = ids[start:stop].tolist()
+            cs = chroms[start:stop].tolist()
+            ps = list(map(str, positions[start:stop].tolist()))
+            x1 = a1s[start:stop].tolist()
+            x2 = a2s[start:stop].tolist()
+            ws = list(map(repr, weights[start:stop].tolist()))
             if have_scale:
-                vid, c, p, a1, a2, w, af_, sd_ = row
-                fh.write(f"{vid}\t{c}\t{p}\t{a1}\t{a2}\t{repr(float(w))}"
-                         f"\t{repr(float(af_))}\t{repr(float(sd_))}\t{sd_source}\n")
+                af_ = list(map(repr, afs[start:stop].tolist()))
+                sd_ = list(map(repr, sds[start:stop].tolist()))
+                lines = ["\t".join((vid, c, p, e1, e2, w, a, s, sd_source))
+                         for vid, c, p, e1, e2, w, a, s in
+                         zip(vids, cs, ps, x1, x2, ws, af_, sd_)]
             else:
-                vid, c, p, a1, a2, w = row
-                fh.write(f"{vid}\t{c}\t{p}\t{a1}\t{a2}\t{repr(float(w))}\n")
+                lines = ["\t".join((vid, c, p, e1, e2, w))
+                         for vid, c, p, e1, e2, w in
+                         zip(vids, cs, ps, x1, x2, ws)]
+            fh.write("\n".join(lines))
+            fh.write("\n")
     return path
 
 

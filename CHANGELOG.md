@@ -4,6 +4,22 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+Memory and speed at 12 million rows, from the 2026-12-16 ldpred3 speed study
+(`outputs/reviews/ldpred3/2026-12-16-speed-12m/`). Outputs are unchanged.
+
+### Changed
+
+- **`write_weights` writes in chunks.** One write per 65,536 rows instead of
+  one per row, without a Python list of every column: about three quarters of
+  the time on 12M rows and a quarter of the peak allocation. The file is the
+  same byte for byte.
+- **`read_sumstats` frees parsed blocks while it concatenates them**, which
+  cuts the peak of a 12M-row read from about 2.5 GB to 1.7 GB.
+- **The reference ID index is compact.** `variant_indices(...)[1]` is a
+  read-only mapping that stores a unique identifier's row as an integer. It
+  still returns row lists and compares equal to the former dict, builds in
+  under half the time, and holds about 110 MB less per 2M variants.
+
 Fixes from the 2026-12-14 SMARTpred round-2 review, which reads its inputs
 through allelign (`outputs/reviews/SMARTpred/2026-12-14-round2/`, unit U08).
 

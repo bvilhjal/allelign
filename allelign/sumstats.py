@@ -1188,13 +1188,20 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
         return reference("")
     if len(pieces) == 1:
         return pieces[0]
-    return Sumstats(*(np.concatenate([getattr(p, f) for p in pieces])
-                      for f in _SUMSTATS_FIELDS),
-                    parse_log=_empty_log(
-                        sum(p.parse_log["n_input"] for p in pieces),
-                        sum(p.parse_log["n_se_from_pval"] for p in pieces),
-                        sum(p.parse_log["n_dropped_test"] for p in pieces)
-                        if i_test is not None else None))
+    parse_log = _empty_log(
+        sum(p.parse_log["n_input"] for p in pieces),
+        sum(p.parse_log["n_se_from_pval"] for p in pieces),
+        sum(p.parse_log["n_dropped_test"] for p in pieces)
+        if i_test is not None else None)
+    # Concatenate one field at a time and release that field from every block
+    # immediately: the old monolithic comprehension kept all block arrays alive
+    # while the full concatenated table was being built (~2x peak allocations).
+    fields = {}
+    for name in _SUMSTATS_FIELDS:
+        fields[name] = np.concatenate([getattr(p, name) for p in pieces])
+        for p in pieces:
+            setattr(p, name, None)
+    return Sumstats(**fields, parse_log=parse_log)
 
 
 def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
