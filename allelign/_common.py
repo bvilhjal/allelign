@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +55,26 @@ def validate_seed(seed):
             or not 0 <= int(seed) <= np.iinfo(np.uint32).max):
         raise ValueError("seed must be an integer in [0, 2**32 - 1] or None")
     return int(seed)
+
+
+def _parse_position(token, *, invalid=0):
+    """Nonnegative int64 coordinate, or a sentinel for invalid tokens.
+
+    Check decimal and scientific notation before rounding to an integer.
+    Even an ordinary locus like 10001.0000000000001 rounds to 10001 in float.
+    """
+    if token.isdecimal() and len(token) <= 19:
+        pos = int(token)
+        return pos if pos < 2**63 else invalid
+    try:
+        if "_" in token:  # Decimal silently removes even misplaced separators.
+            return invalid
+        value = Decimal(token)
+        if value.is_finite() and 0 <= value < 2**63 and value == value.to_integral_value():
+            return int(value)
+    except InvalidOperation:
+        pass
+    return invalid
 
 
 def open_text(path):

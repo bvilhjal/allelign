@@ -28,8 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ._common import atomic_text, open_text
-from .alleles import normalize_chrom
+from ._common import _parse_position, atomic_text, open_text
+from .alleles import has_id, normalize_chrom
 
 __all__ = ["WeightsTable", "write_weights", "read_weights", "ScoringFile",
            "read_scoring_file", "write_pgs_scoring_file", "SD_SOURCES",
@@ -106,14 +106,16 @@ def _validate_columns(*, id, chrom, pos, effect_allele, other_allele, weight,
             raise ValueError(f"{name} must not contain missing or empty values")
         arrays[name] = (np.asarray(stripped, dtype=object)
                         if object_strings else stripped)
-    try:
-        pos_float = np.asarray(arrays["pos"], dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("pos must contain finite non-negative integers") from exc
-    if (not np.all(np.isfinite(pos_float)) or np.any(pos_float < 0)
-            or np.any(pos_float != np.floor(pos_float))):
+    positions = arrays["pos"]
+    # Keep integer coordinates exact, including the unknown-position code 0.
+    if positions.dtype.kind not in "iuf":
+        positions = np.fromiter(
+            (_parse_position(str(p), invalid=-1) for p in positions), np.int64, n)
+    if (positions.min() < 0 or not positions.max().item() < 2**63
+            or (positions.dtype.kind == "f"
+                and not np.all(positions == np.floor(positions)))):
         raise ValueError("pos must contain finite non-negative integers")
-    arrays["pos"] = pos_float.astype(np.int64)
+    arrays["pos"] = positions.astype(np.int64, copy=False)
     try:
         arrays["weight"] = np.asarray(arrays["weight"], dtype=float)
     except (TypeError, ValueError) as exc:
@@ -275,7 +277,7 @@ def read_weights(path, *, sd_source=None, warn_missing_sd_source=True):
                 raise ValueError(f"weights row {line_no} has too few fields")
             try:
                 ids.append(f[index["ID"]]); chrom.append(str(f[index["CHR"]]))
-                pos.append(float(f[index["POS"]]))
+                pos.append(_parse_position(f[index["POS"]].strip(), invalid=-1))
                 a1.append(f[index["A1"]].upper())
                 a2.append(f[index["A2"]].upper())
                 w.append(float(f[index["WEIGHT"]]))
@@ -459,6 +461,10 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
             i, chosen = _pick(header, candidates)
             idx[field_name] = i
             used[field_name] = chosen
+        fallback_id = None
+        if used["id"] == "hm_rsid":
+            fallback_id, _ = _pick(header, ("rsid", "rsids"))
+        n_fallback = 0
         inferred_oa_idx, inferred_oa_name = _pick(header, ("hm_inferotherallele",))
         if idx["weight"] is None:
             raise ValueError(f"{path}: no effect_weight column in {header}")
@@ -503,13 +509,16 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
                 n_bad_weight += 1
                 continue
             sid = fields[idx["id"]].strip() if idx["id"] is not None else ""
-            raw_pos = (fields[idx["pos"]].strip()
-                       if idx["pos"] is not None else "0")
-            if raw_pos.lstrip("-").isdigit():
-                position = int(raw_pos)
-            else:
-                position = 0
-                n_bad_pos += 1
+            if fallback_id is not None and not has_id(sid):
+                raw_id = fields[fallback_id].strip()
+                if has_id(raw_id):
+                    sid = raw_id
+                    n_fallback += 1
+            position = 0
+            if idx["pos"] is not None:
+                position = _parse_position(fields[idx["pos"]].strip())
+                if not position:
+                    n_bad_pos += 1
             oa = (fields[idx["oa"]].strip().upper()
                   if idx["oa"] is not None else "")
             if (oa in _MISSING_ALLELE and inferred_oa_idx is not None
@@ -541,7 +550,7 @@ def read_scoring_file(path, *, prefer_harmonized=True, drop_non_additive=True,
     log = {"n_rows": n_read, "n_kept": int(weight.size),
            "n_non_additive": n_flagged, "n_dosage_specific": n_dosage,
            "n_unparsable_weight": n_bad_weight,
-           "n_inferred_other_allele": n_inferred_oa,
+           "n_inferred_other_allele": n_inferred_oa, "n_fallback_id": n_fallback,
            "n_unparsable_position": n_bad_pos,
            "columns_used": {k: v for k, v in used.items() if v},
            "harmonized_columns": harmonized_columns}
@@ -691,5 +700,5 @@ def write_pgs_scoring_file(path, wt, *, genome_build, pgs_id=None,
                 wt.id, wt.chrom, wt.pos, wt.a1, wt.a2, effect_weight,
                 np.asarray(wt.af_ref, dtype=float)):
             fh.write(f"{vid}\t{_pgs_chrom(c)}\t{int(p)}\t{a1}\t{a2}"
-                     f"\t{ew:.12g}\t{af_:.8g}\n")
+                     f"\t{ew:.17g}\t{af_:.8g}\n")
     return path

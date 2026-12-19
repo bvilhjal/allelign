@@ -4,6 +4,28 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-20
+
+### Fixed
+
+- GWAS Catalog overrides that mix submitted effects with harmonised
+  alleles now raise. The reader and inspector agree on quoted fields.
+  Duplicate selected headers require an explicit column index. Positions
+  must be exact integers. PLINK tested alleles retain their ALT fallback.
+- Automatic build detection requires 20 distinct matching loci. An
+  automatic lift must give at least 20 allele matches and at least double
+  the original count. Specify known builds for small inputs.
+- Duplicate QC recognises swapped allele pairs without identifiers.
+  A chi-square that overflows fails a finite cap. N imputation requires
+  a finite positive total, and extreme maximum-N anchors trigger a warning.
+- Gzip downloads are checked through the trailer before publication.
+  PGS scores fall back to the submitted rsID when the harmonised ID is
+  missing and export weights at round-trip precision.
+- LD screening reports untestable BED variants and flags blocks with
+  strong signals at risk of false removals. The drop rule is unchanged.
+  BED screening accepts multiple workers. LD construction, packed-ID
+  parsing and reference indexing use less temporary storage.
+
 Memory and speed at 12 million rows, from the 2026-12-16 ldpred3 speed study
 (`outputs/reviews/ldpred3/2026-12-16-speed-12m/`). Outputs are unchanged.
 

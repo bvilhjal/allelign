@@ -4,7 +4,7 @@ An LD reference is often a PLINK fileset rather than a precomputed matrix.
 :class:`Bed` reads selected variants as ``int8`` allele counts (``-1`` for a
 missing call) without touching the rest of the file, and
 :func:`ld_consistency_screen_genotypes` runs the split-half screen one block at
-a time, so a genome-wide reference never holds more than one block's LD.
+a time per worker, so LD storage is independent of genome length.
 """
 
 from __future__ import annotations
@@ -14,8 +14,10 @@ import warnings
 
 import numpy as np
 
-from ._common import integer_at_least, validate_seed
-from .warning_markers import LD_SCREEN_HIGH_DROP, LD_SCREEN_UNTESTED
+from ._common import integer_at_least, validate_boolean, validate_seed
+from .ldcheck import (DEFAULT_ROUNDS, DEFAULT_SPLIT_HALF_EIGENVALUE_FLOOR,
+                      DEFAULT_THRESHOLD, DEFAULT_WINDOW, MIN_WINDOW,
+                      _run_screen, chromosome_blocks)
 
 __all__ = ["Bed", "ld_consistency_screen_genotypes", "read_sample_list"]
 
@@ -211,8 +213,12 @@ def _block_seed(seed, block):
 
 
 def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
-                                    seed=0, progress=None, return_stats=False,
-                                    **screen_options):
+                                    seed=0, ncores=1, progress=None, return_stats=False,
+                                    rounds=DEFAULT_ROUNDS, window=DEFAULT_WINDOW,
+                                    threshold=DEFAULT_THRESHOLD,
+                                    eigenvalue_floor=DEFAULT_SPLIT_HALF_EIGENVALUE_FLOOR,
+                                    verbose=False, progress_label="LD consistency screen",
+                                    stats_out=None, _eigh=None, _warning_stacklevel=2):
     """The split-half LD screen with LD computed from reference genotypes.
 
     ``z[i]`` is the z-score of ``bed`` row ``var_index[i]`` (each row at most
@@ -220,28 +226,31 @@ def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
     ``var_index`` and ``beta / se``. Each chromosome, in ``.bim`` order, is
     cut into near-equal blocks of at most ``max_block`` variants; every block's
     correlation matrix is formed from the genotypes, screened with
-    :func:`allelign.ld_consistency_screen` (``screen_options``: ``rounds``,
-    ``window``, ``threshold``, ``eigenvalue_floor``) and released. Each block
-    draws its splits from a stream fixed by ``(seed, block number)``.
+    :func:`allelign.ld_consistency_screen` and released. With ``ncores > 1``
+    use a reentrant BLAS pinned to one thread and budget one block per worker.
+    The splits depend only on ``(seed, block number)``. The caller receives
+    progress in block order.
 
-    Returns the keep mask aligned to ``z`` (and, with ``return_stats``,
-    ``n_tested``, ``n_untested``, ``n_dropped`` and ``n_blocks``). Drop-rate
-    and untested-fraction warnings are issued once, for the whole screen.
+    With ``return_stats``, ``n_tested`` requires both a window and variation
+    in the selected samples. The other rows are kept as ``n_untested``.
+    ``n_no_variation`` counts invariant rows across *all* blocks, including
+    ``n_all_missing`` rows with no calls. These can also be in short blocks.
 
-    A small reference makes the screen drop more: with a few hundred samples
-    the sampling noise in R alone can flag several percent of variants (see
-    docs/guide.md). Prefer the LD the statistics will be fitted with.
+    ``max_abs_z`` is over all rows. ``n_strong_blocks`` counts screened blocks
+    with |z| > 30 and ``n_dropped_strong`` counts drops in those blocks.
+    Regularisation can flag genuine associations even with exact LD. Check
+    these calls, especially with a small or mismatched panel. The warning
+    thresholds do not change the keep mask.
     """
-    from .ldcheck import (DEFAULT_DROP_FRACTION_WARN,
-                          DEFAULT_UNTESTED_FRACTION_WARN, MIN_WINDOW,
-                          chromosome_blocks, ld_blocks_from_genotypes,
-                          ld_consistency_screen)
     if not isinstance(bed, Bed):
         raise TypeError("bed must be an allelign.Bed")
     var_index = np.asarray(var_index, dtype=np.int64).reshape(-1)
     z = np.asarray(z, dtype=np.float64).reshape(-1)
     if z.shape != var_index.shape:
         raise ValueError("z and var_index must have the same length")
+    if not np.isfinite(z).all():
+        raise ValueError("z contains non-finite values; filter them first")
+    validate_boolean(return_stats=return_stats)
     if var_index.size and (var_index.min() < 0
                            or var_index.max() >= bed.n_variants):
         raise ValueError("var_index is out of range for the .bed")
@@ -255,45 +264,15 @@ def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
     rows = var_index[order]
     sizes = chromosome_blocks(np.asarray(bed.variants.chrom, dtype=object)[rows],
                               max_size=max_block) if rows.size else []
-    keep_sorted = np.ones(rows.size, dtype=bool)
-    n_tested = n_untested = 0
-    start = 0
-    with warnings.catch_warnings():
-        # Per-block rate warnings would repeat; one summary follows.
-        for marker in (LD_SCREEN_HIGH_DROP, LD_SCREEN_UNTESTED):
-            warnings.filterwarnings("ignore", message=f".*{marker}",
-                                    category=RuntimeWarning)
-        for b, size in enumerate(sizes):
-            sl = slice(start, start + size)
-            blocks = ld_blocks_from_genotypes(bed.read(rows[sl]), [size])
-            keep, stats = ld_consistency_screen(
-                blocks, z[order[sl]], seed=_block_seed(seed, b),
-                return_stats=True, **screen_options)
-            keep_sorted[sl] = keep
-            n_tested += stats["n_tested"]
-            n_untested += stats["n_untested"]
-            start += size
-            if progress is not None:
-                progress({"step": "LD consistency screen", "done": b + 1,
-                          "total": len(sizes), "unit": "block"})
-    keep = np.empty_like(keep_sorted)
-    keep[order] = keep_sorted
-    n_dropped = int((~keep).sum())
-    total = int(keep.size)
-    if n_tested and n_dropped / n_tested > DEFAULT_DROP_FRACTION_WARN:
-        warnings.warn(
-            f"{LD_SCREEN_HIGH_DROP} {n_dropped:,} of {n_tested:,} tested "
-            f"variants ({n_dropped / n_tested:.0%}). With LD from reference "
-            "genotypes, a small reference panel is the usual cause: sampling "
-            "noise in R flags variants that are consistent with the true LD.",
-            RuntimeWarning, stacklevel=2)
-    if n_untested and (n_tested == 0
-                       or n_untested / total >= DEFAULT_UNTESTED_FRACTION_WARN):
-        warnings.warn(
-            f"LD-consistency screen tested {n_tested:,} of {total:,} variants "
-            f"({n_untested:,} {LD_SCREEN_UNTESTED} of size {MIN_WINDOW} and "
-            "were kept unevaluated).", RuntimeWarning, stacklevel=2)
-    if return_stats:
-        return keep, {"n_tested": int(n_tested), "n_untested": int(n_untested),
-                      "n_dropped": n_dropped, "n_blocks": len(sizes)}
-    return keep
+    specs, start = [], 0
+    for size in sizes:
+        sl = slice(start, start + size)
+        specs.append((rows[sl], order[sl], None))
+        start += size
+    keep, stats = _run_screen(
+        specs, z, z.size, rounds=rounds, window=window, threshold=threshold,
+        eigenvalue_floor=eigenvalue_floor, seed=seed, ncores=ncores,
+        verbose=verbose, progress=progress, progress_label=progress_label,
+        stats_out=stats_out, eigh=_eigh, bed=bed,
+        warning_stacklevel=_warning_stacklevel + 1)
+    return (keep, stats) if return_stats else keep

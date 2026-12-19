@@ -1,70 +1,76 @@
-"""Draw Figure 1. Run from the repository root with a Matplotlib installation."""
+"""Draw the GWAS alignment schematic at a 132 mm print width."""
 
+from contextlib import contextmanager
 from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+from matplotlib.path import Path as PlotPath
 
 
-def main():
-    out = Path(__file__).resolve().parent / "figures"
+# Positions are in millimetres on the printed page.
+WIDTH, HEIGHT = 132, 62
+STAGES = [
+    ("Input", "GWAS statistics", "Local file or accession", 24, 53, False),
+    ("Reference", "Reference variants", "Genome build, loci, alleles", 108, 53, False),
+    ("Read", "Read", "Alleles, effects, SE, N", 24, 32, False),
+    ("QC", "Filter rows", "Validity, duplicates,\nN, MAF, INFO", 66, 32, False),
+    ("Align", "Align", "Check loci and orient\neffects to reference A1", 108, 32, False),
+    ("Checks", "Optional checks", "Frequency, dosage SD, LD", 66, 11, True),
+    ("Output", "Aligned effects", "Coverage and drop reasons", 108, 11, False),
+]
+CONNECTIONS = [
+    ("Input", "Read", ((24, 46), (24, 39)), False),
+    ("Reference", "Align", ((108, 46), (108, 39)), False),
+    ("Read", "QC", ((41, 32), (49, 32)), False),
+    ("QC", "Align", ((83, 32), (91, 32)), False),
+    ("Align", "Output", ((108, 25), (108, 18)), False),
+    ("Align", "Checks", ((96, 25), (96, 21.5), (66, 21.5), (66, 18)), True),
+    ("Checks", "Output", ((83, 11), (91, 11)), True),
+]
+
+
+@contextmanager
+def draw():
+    with plt.rc_context({
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"],
+        "font.size": 6.5,
+        "pdf.fonttype": 42,
+    }):
+        fig = plt.figure(figsize=(WIDTH / 25.4, HEIGHT / 25.4))
+        ax = fig.add_axes((0, 0, 1, 1), xlim=(0, WIDTH), ylim=(0, HEIGHT))
+        ax.axis("off")
+        ink = "#263747"
+        for _, title, body, x, y, optional in STAGES:
+            ax.add_patch(FancyBboxPatch(
+                (x - 17, y - 7), 34, 14, boxstyle="round,pad=0,rounding_size=1.5",
+                facecolor="white" if optional else "#f0f3f5", edgecolor=ink,
+                linewidth=0.6, linestyle="--" if optional else "-"))
+            ax.text(x, y + 3.1, title, ha="center", va="center",
+                    color=ink, fontweight="bold", fontsize=7)
+            ax.text(x, y - 2, body, ha="center", va="center", color=ink)
+        for _, _, points, optional in CONNECTIONS:
+            ax.add_patch(FancyArrowPatch(
+                path=PlotPath(points), arrowstyle="-|>", color=ink,
+                linewidth=0.65, linestyle="--" if optional else "-",
+                mutation_scale=7))
+        try:
+            yield fig
+        finally:
+            plt.close(fig)
+
+
+def main(out=None):
+    if out is None:
+        out = Path(__file__).resolve().parent / "figures"
     out.mkdir(exist_ok=True)
-    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 8.5,
-                         "text.color": "#233247", "pdf.fonttype": 42})
-    fig, ax = plt.subplots(figsize=(6.3, 2.85))
-    fig.subplots_adjust(left=0, right=1, bottom=0, top=1)
-    ax.set(xlim=(0, 6.3), ylim=(0, 2.85))
-    ax.axis("off")
-
-    def box(x, y, w, h, fill, dashed=False):
-        ax.add_patch(FancyBboxPatch(
-            (x, y), w, h, boxstyle="round,pad=0,rounding_size=0.07",
-            facecolor=fill, edgecolor="#8c9aa8", linewidth=0.8,
-            linestyle="--" if dashed else "-"))
-
-    def arrow(start, end):
-        ax.annotate("", xy=end, xytext=start, arrowprops={
-            "arrowstyle": "-|>", "color": "#627589", "lw": 1,
-            "shrinkA": 1, "shrinkB": 1, "mutation_scale": 9})
-
-    ax.text(0.10, 2.70, "GWAS summary statistics", ha="left", fontsize=9,
-            weight="bold")
-    ax.text(0.10, 2.48, "Local file or public accession", ha="left", fontsize=8)
-    arrow((0.82, 2.39), (0.82, 2.13))
-
-    box(3.24, 2.38, 2.96, 0.39, "#edf1f5")
-    ax.text(4.72, 2.575, "Reference: build, loci, alleles; AF / LD", ha="center",
-            va="center", fontsize=8.3)
-    arrow((3.91, 2.38), (3.91, 2.13))
-    arrow((5.48, 2.38), (5.48, 2.13))
-
-    steps = [
-        (0.10, "1  Read", "Map columns\nlog(OR), SE, N", "#edf4fb"),
-        (1.67, "2  Filter rows", "Finite values\nDuplicates, N\nMAF, INFO", "#edf4fb"),
-        (3.24, "3  Align", "Check build / locus\nOrient to allele a1\nDrop ambiguity", "#e9f4f0"),
-        (4.81, "4  Check", "AF and dosage SD\nLD consistency\nExplicit calls", "#faf4e9"),
-    ]
-    for i, (x, title, body, fill) in enumerate(steps):
-        box(x, 0.95, 1.39, 1.16, fill, dashed=i == 3)
-        ax.text(x + 0.695, 1.87, title, ha="center", weight="bold", fontsize=10)
-        ax.text(x + 0.695, 1.40, body, ha="center", va="center", fontsize=8.1,
-                linespacing=1.5)
-        if i < 3:
-            arrow((x + 1.39, 1.54), (steps[i + 1][0], 1.54))
-
-    arrow((5.505, 0.95), (5.505, 0.71))
-    box(0.10, 0.15, 6.10, 0.54, "#f3f5f7")
-    ax.text(3.15, 0.50, "Effects counting reference allele a1 + source / reference indices",
-            ha="center", va="center", fontsize=9, weight="bold")
-    ax.text(3.15, 0.29, "Retain coverage, settings and drop reasons alongside the aligned table",
-            ha="center", va="center", fontsize=8.3)
-    fig.savefig(out / "method_outline.pdf", metadata={"CreationDate": None,
-                                                      "ModDate": None})
-    fig.savefig(out / "method_outline.png", dpi=240)
-    plt.close(fig)
+    with draw() as fig:
+        fig.savefig(out / "method_outline.pdf", metadata={"CreationDate": None})
+        fig.savefig(out / "method_outline.png", dpi=320)
 
 
 if __name__ == "__main__":

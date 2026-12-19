@@ -9,7 +9,8 @@ effect signs, so the rules are explicit:
    identifier at a disagreeing chrom/pos is unmatched (a silent build mix-up),
    an identifier held at several loci is resolved by the row's coordinates or
    rejected, and neither falls through to a different variant at the row's
-   coordinates. A row with no usable identifier matches by ``(chrom, pos)``.
+   coordinates. A row whose identifier is missing or absent from the reference
+   matches by ``(chrom, pos)``.
    Chromosome labels are normalised (:func:`~allelign.alleles.normalize_chrom`)
    and ``pos <= 0`` means missing.
 2. *Ambiguity.* With ``drop_ambiguous`` (default) a strand-ambiguous pair
@@ -18,7 +19,9 @@ effect signs, so the rules are explicit:
    complemented, complemented and swapped; a swap negates ``beta``.
 4. *Claim.* Each reference variant is taken by at most one row, the first in
    file order to reach it with compatible alleles and finite ``beta``/``se``.
-   Several rows at one locus (multi-allelic sites) are tried in order.
+   Several reference rows at one locus are tried in reference order. If more
+   than one is strand-compatible, reordering them can change the selected
+   reference variant and the sign of its aligned effect.
 
 Output rows are in reference order; ``src_index`` points back to the input.
 Two implementations of one rule set -- a vectorised join for plain string and
@@ -43,6 +46,7 @@ from .alleles import (MISSING_IDS, has_id,
                       is_ambiguous as _ambiguous_pair,
                       normalize_chrom as _norm_chrom,
                       reverse_complement as _complement)
+from .build import _MIN_BUILD_MATCHES
 from .weights import ScoringFile, _MISSING_ALLELE
 
 __all__ = ["Harmonized", "harmonize", "diagnose_match", "reference_coverage",
@@ -139,9 +143,13 @@ class _IdIndex(Mapping):
         return self._rows.get(key, -1)
 
     def rows(self, key):
-        """List of row indices for ``key``, or ``None``."""
+        """Fresh list of row indices for ``key``, or ``None``."""
+        return self.get(key)
+
+    def _candidate_rows(self, key):
+        """Internal lookup. Borrow the cached list for repeated identifiers."""
         row = self._rows.get(key)
-        if row is None or row == -1:
+        if row is None:
             return None
         if row == -2:
             return self._multi[key]
@@ -150,15 +158,7 @@ class _IdIndex(Mapping):
     def __getitem__(self, key):
         row = self._rows[key]
         if row == -2:
-            return self._multi[key]
-        return [row]
-
-    def get(self, key, default=None):
-        row = self._rows.get(key)
-        if row is None:
-            return default
-        if row == -2:
-            return self._multi[key]
+            return self._multi[key].copy()
         return [row]
 
     def __contains__(self, key):
@@ -172,16 +172,6 @@ class _IdIndex(Mapping):
 
     def keys(self):
         return self._rows.keys()
-
-    def items(self):
-        multi = self._multi
-        return ((key, multi[key] if row == -2 else [row])
-                for key, row in self._rows.items())
-
-    def values(self):
-        multi = self._multi
-        return (multi[key] if row == -2 else [row]
-                for key, row in self._rows.items())
 
 
 def _build_id_index(variants):
@@ -200,10 +190,7 @@ def _build_id_index(variants):
             if (isinstance(v_id, np.ndarray) and v_id.dtype.kind == "U") or not any(
                     not key for key in rows):
                 return _IdIndex(rows)
-            rows, multi = _build_id_index_loop(v_id, None)
-            return _IdIndex(rows, multi)
-        rows, multi = _build_id_index_loop(v_id, None)
-        return _IdIndex(rows, multi)
+        del ids, rows
     rows, multi = _build_id_index_loop(v_id, alternate_id)
     return _IdIndex(rows, multi)
 
@@ -531,6 +518,7 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
             | ((g_pos == q) & (g["chrom"][gi] == q_chrom[rows])))
     cand[rows[keep]] = gi[keep]
     n_unmatched += int(rows.size - np.count_nonzero(keep))
+    del gi, q, g_pos, keep, label_codes, usable
 
     rows = np.flatnonzero(id_hit == -2)
     if rows.size:
@@ -538,7 +526,7 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
         s_id, s_chrom, raw_pos = (columns["id"], columns["chrom"],
                                   _rows(columns["raw_pos"]))
         for k in rows.tolist():
-            candidates = by_id.rows(s_id[k])
+            candidates = by_id._candidate_rows(s_id[k])
             hits = _coordinate_candidates(candidates, variants,
                                           s_chrom[k], raw_pos[k], memo,
                                           query_memo)
@@ -551,8 +539,10 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
                 cand[k] = hits[0]
             else:
                 multi[k] = hits
+        del raw_pos
 
     rows = np.flatnonzero(id_hit == -1)
+    del id_hit
     if rows.size:
         index = _position_index(g, cache)
         if index is False:
@@ -572,6 +562,8 @@ def _harmonize_vector(sumstats, variants, entry, columns, drop_ambiguous):
                            lo[width > 1].tolist(), hi[width > 1].tolist()):
             multi[k] = key_rows[a:b].tolist()
         n_unmatched += int(rows.size - np.count_nonzero(width))
+        del q, c, ok, rows_ok, qk, lo, hi, width, one
+    del rows, q_chrom
 
     vocab, local = g["vocab"], {}
     ea_up, ea_idx, ea_val = _sumstats_alleles(columns["ea"], vocab, local)
@@ -711,8 +703,9 @@ def harmonize(sumstats, variants, *, drop_ambiguous=True, status=None,
     half of the reference that shows the genome-build mismatch signature is
     checked with :func:`~allelign.lift.detect_build`. When the rows fit
     the other build, they are lifted over (UCSC chain file, downloaded once)
-    and matched again; the result is kept if it matches at least twice as
-    many variants, with a warning and ``log["liftover"]`` as the record.
+    and matched again. The result is kept if at least 20 variants match and
+    the number of matches at least doubles, with a warning and
+    ``log["liftover"]`` as the record.
     Well-matched alignments are never touched. ``liftover=False`` turns the
     check off.
     """
@@ -776,7 +769,7 @@ def _build_mismatch_signature(sumstats, variants, result, *, sample=20_000):
             elsewhere += 1
     if held:
         # Require a minimum number of observations even for very large files.
-        return (elsewhere >= 20
+        return (elsewhere >= _MIN_BUILD_MATCHES
                 and elsewhere * n_unmatched >= AUTO_LIFTOVER_MIN_ROWS * unmatched.size
                 and elsewhere / held >= BUILD_MISMATCH_FRACTION)
     pos = np.asarray(ss_pos)
@@ -817,7 +810,7 @@ def _auto_liftover(sumstats, variants, result, drop_ambiguous, status,
     again = _harmonize(lifted, variants, drop_ambiguous, fresh)
     record = {**lift_log, "detected": found, "n_matched_before": len(result),
               "n_matched_after": len(again)}
-    if len(again) < 2 * max(len(result), 1):
+    if len(again) < max(_MIN_BUILD_MATCHES, 2 * len(result)):
         result.log["liftover"] = {"applied": False, **record}
         return result
     if status is not None:
@@ -874,7 +867,7 @@ def _harmonize_rows(sumstats, variants, entry, drop_ambiguous, status=None):
     s_beta, s_se, s_n = (_rows(sumstats.beta), _rows(sumstats.se),
                          _rows(sumstats.n_eff))
     v_a1, v_a2 = variants.a1, variants.a2
-    by_id_rows = by_id.rows
+    by_id_rows = by_id._candidate_rows
     isfinite = math.isfinite
 
     idx, betas, ses, ns, flips, srcs = [], [], [], [], [], []
@@ -1033,6 +1026,9 @@ class _ReferenceLoci:
     def __len__(self):
         return len(self._by_id)
 
+    def __contains__(self, key):
+        return key in self._by_id
+
     def _norm(self, raw):
         norm = self._memo.get(raw)
         if norm is None:
@@ -1041,7 +1037,7 @@ class _ReferenceLoci:
 
     def loci(self, key):
         """Distinct normalised ``(chrom, pos)`` pairs for ``key``, or ``None``."""
-        rows = self._by_id.rows(key)
+        rows = self._by_id._candidate_rows(key)
         if not rows:
             return None
         return {(self._norm(self._chrom[gi]), int(self._pos[gi]))
@@ -1059,6 +1055,7 @@ def _diagnose_unmatched(sumstats, variants, harmonized):
               "n_unmatched_id_elsewhere": 0,
               "n_unmatched_id_absent": 0,
               "n_unmatched_id_missing": 0,
+              "n_unmatched_at_matched_locus": 0,
               "examples": []}
     if unmatched.size == 0:
         return report
@@ -1067,7 +1064,7 @@ def _diagnose_unmatched(sumstats, variants, harmonized):
     memo = {}
     for k in unmatched:
         key = ss_id[k]
-        if not key:
+        if not has_id(key):
             report["n_unmatched_id_missing"] += 1
             continue
         loci = index.loci(key)
@@ -1082,12 +1079,18 @@ def _diagnose_unmatched(sumstats, variants, harmonized):
             here = int(ss_pos[k])
         except (TypeError, ValueError, OverflowError):
             here = 0
-        if (not norm or here <= 0 or (norm, here) in loci
-                or not any(chrom and pos > 0 for chrom, pos in loci)):
+        if not norm or here <= 0:
+            continue
+        if (norm, here) in loci:
+            report["n_unmatched_at_matched_locus"] += 1
+            continue
+        representative = min(((chrom, pos) for chrom, pos in loci if chrom and pos > 0),
+                             default=None)
+        if representative is None:
             continue
         report["n_unmatched_id_elsewhere"] += 1
         if len(report["examples"]) < 3:
-            ref_chrom, ref_pos = sorted(loci)[0]
+            ref_chrom, ref_pos = representative
             report["examples"].append(
                 f"{key} GWAS {norm}:{here} vs reference "
                 f"{ref_chrom}:{ref_pos}")
@@ -1102,8 +1105,10 @@ def reference_coverage(sumstats, variants, harmonized, *, n_reference=None):
     unrepresentative corner of the reference. Returns a dict with the two
     fractions and a ``reason`` from a fixed vocabulary --
     ``adequate_coverage``, ``no_rows_offered``, ``build_mismatch``,
-    ``absent_identifiers``, ``rows_rejected_at_matched_locus``,
+    ``absent_identifiers``, ``rows_rejected_at_matched_locus``, ``unmatched_rows``,
     ``sparse_sumstats`` -- plus the unmatched-row breakdown when it looked.
+    The same-locus count requires a reference-held identifier and coordinates
+    agreeing with one of its loci.
 
     Preparation uses the same report and adds validity, QC and re-anchoring
     counts, so CLI and web runs diagnose a thin alignment consistently.
@@ -1140,17 +1145,20 @@ def _reference_coverage(sumstats, variants, harmonized, *, n_reference=None,
     cached = lift.get("unmatched") if isinstance(lift, dict) else None
     counts = ("n_unmatched_rows", "n_unmatched_id_elsewhere",
               "n_unmatched_id_absent", "n_unmatched_id_missing")
+    same_locus = cached.get("n_unmatched_at_matched_locus", 0) if isinstance(cached, dict) else 0
     diagnosis = None
     if (isinstance(lift, dict) and lift.get("applied") is True and lift.get("n_rows") == n_rows
             and lift.get("n_matched_after") == len(harmonized)
             and isinstance(cached, dict)
             and all(type(cached.get(key)) is int and cached[key] >= 0 for key in counts)
             and cached["n_unmatched_rows"] == n_rows - len(harmonized)
-            and sum(cached[key] for key in counts[1:]) <= cached["n_unmatched_rows"]
+            and type(same_locus) is int and same_locus >= 0
+            and same_locus + sum(cached[key] for key in counts[1:]) <= cached["n_unmatched_rows"]
             and isinstance(cached.get("examples"), list)
             and len(cached["examples"]) <= 3
             and all(isinstance(value, str) for value in cached["examples"])):
         diagnosis = {key: cached[key] for key in counts}
+        diagnosis["n_unmatched_at_matched_locus"] = same_locus
         diagnosis["examples"] = list(cached["examples"])
     if diagnosis is None:
         diagnosis = _diagnose_unmatched(sumstats, variants, harmonized)
@@ -1168,7 +1176,8 @@ def _reference_coverage(sumstats, variants, harmonized, *, n_reference=None,
         "qc_removed_rows" if n_qc_dropped and n_qc_dropped >= max(n_matched, 1) else
         "build_mismatch" if build_mismatch else
         "absent_identifiers" if absent and absent >= elsewhere else
-        "rows_rejected_at_matched_locus" if n_unmatched else
+        "rows_rejected_at_matched_locus" if 2 * diagnosis["n_unmatched_at_matched_locus"] > n_unmatched else
+        "unmatched_rows" if n_unmatched else
         "sparse_sumstats")
     return out
 
@@ -1195,9 +1204,8 @@ def coverage_message(coverage, *, label="sumstats", n_invalid=0,
     if reason == "no_rows_offered":
         return (f"{label}: QC removed every row before alignment to the LD "
                 "reference, so no variant could match. Check the QC filters "
-                "against the file's columns -- a missing or unparsed "
-                "sample-size, allele-frequency, or standard-error column "
-                "removes every row -- before suspecting the reference.")
+                "against the file's columns. For example, check whether "
+                "sample sizes and standard errors were read correctly.")
     lines = [
         f"{label}: only {coverage['n_matched']:,} of {coverage['n_cache']:,} "
         f"LD-reference variants are covered "
@@ -1238,11 +1246,13 @@ def coverage_message(coverage, *, label="sumstats", n_invalid=0,
             "identifier the reference does not hold at all, which points at a "
             "different variant set or ancestry panel rather than at "
             "coordinates.")
-    elif reason == "rows_rejected_at_matched_locus":
-        lines.append(
-            "The unmatched rows are present in the reference at the same "
-            "locus, so they were rejected on alleles, duplication, or a "
-            "non-finite effect; check the effect/other allele columns.")
+    elif reason == "rows_rejected_at_matched_locus" and (count := coverage.get("n_unmatched_at_matched_locus")):
+        lines.append(f"For {count:,} unmatched rows the reference holds the identifier "
+                     "at the same locus. Check the allele, duplication and "
+                     "non-finite effect counts from harmonisation.")
+    elif reason in ("unmatched_rows", "rows_rejected_at_matched_locus"):
+        lines.append("Check the chromosome, position and allele columns against "
+                     "the reference, along with the harmonisation rejection counts.")
     elif reason == "rows_failed_validity":
         lines.append(
             f"{n_invalid:,} of the {n_harmonized:,} harmonized rows had a "
@@ -1270,9 +1280,9 @@ def diagnose_match(sumstats, variants, *, sample=2000):
 
     Returns a dict with overlap counts and a human-readable ``message``.
     """
-    gid = {v for v in variants.id if has_id(v)}
-    sid = {s for s in sumstats.id if has_id(s)}
-    rsid_overlap = len(sid & gid)
+    index = _ReferenceLoci(variants)
+    shared = {key for key in sumstats.id if key in index}
+    rsid_overlap = len(shared)
 
     gpos = {(_norm_chrom(variants.chrom[i]), int(variants.pos[i]))
             for i in range(len(variants)) if int(variants.pos[i]) > 0}
@@ -1286,18 +1296,15 @@ def diagnose_match(sumstats, variants, *, sample=2000):
 
     build_mismatch = False
     if rsid_overlap:
-        g_at = {variants.id[i]: (_norm_chrom(variants.chrom[i]),
-                                 int(variants.pos[i]))
-                for i in range(len(variants)) if variants.id[i]}
         # sorted, not set order: set iteration varies with hash randomisation.
-        shared = set(sorted(sid & gid)[:sample])
+        loci = {key: {(chrom, pos) for chrom, pos in index.loci(key) if chrom and pos > 0}
+                for key in sorted(shared)[:sample]}
         disagree = tot = 0
-        for k in range(len(sumstats)):
-            r = sumstats.id[k]
-            if r in g_at and r in shared:
+        for key, chrom, pos in zip(sumstats.id, sumstats.chrom, sumstats.pos):
+            held = loci.get(key)
+            if held and (here := int(pos)) > 0 and (chrom := _norm_chrom(chrom)):
                 tot += 1
-                if g_at[r] != (_norm_chrom(sumstats.chrom[k]),
-                               int(sumstats.pos[k])):
+                if (chrom, here) not in held:
                     disagree += 1
         build_mismatch = tot > 0 and disagree / tot > 0.5
 
@@ -1331,7 +1338,7 @@ def diagnose_match(sumstats, variants, *, sample=2000):
 
 
 def count_positional_only_matches(sumstats, variants, harmonized):
-    """Matched rows whose identifier the reference lacks (position-only match).
+    """Count matches carrying a usable identifier absent from the reference.
 
     A coordinate can land on a *different* variant that happens to carry a
     compatible allele pair, so these rows cannot be verified by identifier.
@@ -1343,7 +1350,7 @@ def count_positional_only_matches(sumstats, variants, harmonized):
     n = 0
     for k in np.asarray(harmonized.src_index, dtype=np.int64):
         key = ss_id[k]
-        if key and key not in by_id:
+        if key not in by_id and has_id(key):
             n += 1
     return n
 
@@ -1504,7 +1511,7 @@ def _complete_score_pairs(rows, variants, entry, incomplete):
     query_memo = {}
     for k in np.flatnonzero(incomplete).tolist():
         chrom, pos = rows.chrom[k], int(rows.pos[k])
-        candidates = by_id.rows(rows.id[k])
+        candidates = by_id._candidate_rows(rows.id[k])
         if candidates:
             if len(candidates) > 1:
                 candidates = _coordinate_candidates(candidates, variants, chrom, pos,

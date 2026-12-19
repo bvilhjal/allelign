@@ -11,6 +11,9 @@ __all__ = ["normalize_build", "check_build", "BuildMismatchError", "BUILDS"]
 
 BUILDS = ("GRCh37", "GRCh38")
 
+# A relative overlap margin alone lets a few chance coincidences name a build.
+_MIN_BUILD_MATCHES = 20
+
 _ALIASES = {
     "grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "build37": "GRCh37",
     "37": "GRCh37", "hs37d5": "GRCh37",

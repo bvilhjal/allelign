@@ -207,3 +207,14 @@ def test_dosage_specific_rows_are_not_read_as_additive(tmp_path):
     assert sf.log["n_dosage_specific"] == 1 and sf.log["n_non_additive"] == 1
     kept = read_scoring_file(path, drop_non_additive=False)
     assert kept.id.tolist() == ["rs1", "rs2", "rs3"]
+
+
+def test_missing_harmonized_id_falls_back_before_filtering(tmp_path):
+    path = _write(tmp_path, [("rs1", 1, 21, "A", "G", .1, ""),
+                             ("rs2", 1, 22, "A", "C", .2, "rs3"),
+                             ("rs4", 1, 2**64, "A", "C", .3, ".")],
+                  COLUMNS + ["hm_rsID"])
+    sf = read_scoring_file(path)
+    assert list(sf.id) == ["rs1", "rs3", "rs4"]
+    assert list(sf.pos) == [21, 22, 0]
+    assert sf.log["n_fallback_id"] == 2

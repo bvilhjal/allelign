@@ -9,8 +9,9 @@ alignment shows the build-mismatch signature (``liftover="auto"``).
 
 The UCSC chain files are downloaded once into the allelign cache
 (:func:`~allelign.download.cache_dir`) and checked against their SHA-256.
-Each position is lifted as a single base, as UCSC liftOver does for one-base
-regions; a position in a reversed block has its alleles reverse-complemented.
+A single-base variant lifts as a one-base region. A multibase allele must
+lift across its whole interval, and alleles in reversed blocks are
+reverse-complemented when their position can be resolved.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import shutil
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from http.client import IncompleteRead
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +30,7 @@ import numpy as np
 from . import download as _dl
 from .alleles import normalize_chrom, reverse_complement
 from .weights import ScoringFile
-from .build import normalize_build
+from .build import _MIN_BUILD_MATCHES, normalize_build
 
 __all__ = ["CHAIN_FILES", "Chain", "fetch_chain", "read_chain", "load_chain",
            "lift_positions", "liftover", "detect_build"]
@@ -93,7 +95,7 @@ def fetch_chain(source, target, *, cache=None, opener=None):
     try:
         with opener(url) as response, _dl._atomic_binary(path) as handle:
             shutil.copyfileobj(response, handle)
-    except OSError as exc:
+    except (OSError, IncompleteRead) as exc:
         raise ValueError(f"could not download the {key[0]} to {key[1]} chain "
                          f"file from {url} ({exc})") from exc
     if _sha256(path) != sha256:
@@ -274,6 +276,8 @@ def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
     blocks the alleles are reverse-complemented, so ``beta`` keeps counting
     the same allele. A multibase row is placed by its whole allele interval
     (see ``log["n_multibase_unresolved"]`` for those that cannot be).
+    I/D-coded indels on reversed blocks are unmapped because the span is
+    unknown (``log["n_symbolic_indel_unresolved"]``).
     A :class:`~allelign.weights.ScoringFile` records ``target`` as its
     ``genome_build``.
     """
@@ -283,6 +287,14 @@ def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
     pos = np.asarray(sumstats.pos, dtype=np.int64)
     has_coordinates = (pos > 0) & (_normalized(sumstats.chrom) != "")
     new_chrom, new_pos, reverse, mapped = lift_positions(chain, sumstats.chrom, pos)
+    symbolic = {"I", "D", "i", "d"}
+    n_symbolic = 0
+    for k in np.flatnonzero(reverse):
+        other = sumstats.oa[k]
+        if (sumstats.ea[k] in symbolic or other in symbolic
+                or ("/" in other and any(a.strip() in symbolic for a in other.split("/")))):
+            mapped[k] = False
+            n_symbolic += 1
     n_multibase, n_unresolved = _lift_multibase(
         chain, sumstats.chrom, pos, sumstats.ea, sumstats.oa, new_chrom,
         new_pos, reverse, mapped)
@@ -309,6 +321,7 @@ def liftover(sumstats, source, target, *, chain=None, cache=None, opener=None):
            "n_without_coordinates": int((~has_coordinates).sum()),
            "n_multibase": n_multibase,
            "n_multibase_unresolved": n_unresolved,
+           "n_symbolic_indel_unresolved": n_symbolic,
            "chain": CHAIN_FILES.get((source, target), ("custom",))[0]}
     return lifted, log
 
@@ -317,42 +330,47 @@ _CHROM_CODES = {**{str(c): c for c in range(1, 23)}, "X": 23, "Y": 24, "MT": 25}
 
 
 def _locus_keys(norm_chrom, pos):
-    """``chrom * 10**10 + pos`` for primary chromosomes and positive positions, else -1."""
+    """Pack primary chromosomes and positions in distinct, bounded ranges."""
     codes = np.array([_CHROM_CODES.get(c, 0) for c in norm_chrom], dtype=np.int64)
     pos = np.asarray(pos, dtype=np.int64)
-    return np.where((codes > 0) & (pos > 0), codes * 10**10 + pos, -1)
+    stride = 10**10
+    valid = (codes > 0) & (pos > 0) & (pos < stride)
+    codes *= stride
+    np.add(codes, pos, out=codes, where=valid)
+    codes[~valid] = -1
+    return codes
 
 
 def _agreement(keys, reference_keys):
-    """Fraction of ``keys`` (ignoring -1) found among the sorted ``reference_keys``."""
-    valid = keys >= 0
-    if not valid.any():
-        return 0.0
-    keys = keys[valid]
+    """Counts of matched rows and distinct loci among sorted reference keys."""
+    keys = keys[keys >= 0]
     found = np.searchsorted(reference_keys, keys)
-    found = np.minimum(found, reference_keys.size - 1)
-    return float(np.mean(reference_keys[found] == keys) * valid.mean())
+    np.minimum(found, reference_keys.size - 1, out=found)
+    matched = keys[reference_keys[found] == keys]
+    return int(matched.size), int(np.unique(matched).size)
 
 
 def detect_build(sumstats, variants, *, sample=50_000, cache=None, opener=None):
     """Which genome builds make ``sumstats`` agree with the ``variants`` reference.
 
     Up to ``sample`` rows with coordinates are compared with the reference's
-    positions as they are and after each liftover. ``relation`` is ``same``
-    when they agree as they are, ``differ`` when a liftover agrees at least
-    :data:`DETECTION_MARGIN` times better (then ``sumstats_build`` and
-    ``reference_build`` name the two builds), else ``unclear``. The two
-    chain files are downloaded on first use. Identifiers are not needed.
+    positions as they are and after each liftover. The best hypothesis must
+    match at least 20 distinct loci and agree at least :data:`DETECTION_MARGIN`
+    times as well as the next-best hypothesis. ``relation`` is then ``same``
+    or ``differ`` (with the two builds named for ``differ``), else ``unclear``.
+    The agreement fractions and counts are reported for each hypothesis. The
+    two chain files are downloaded on first use. Identifiers are optional.
     """
     pos = np.asarray(sumstats.pos, dtype=np.int64)
     norm = _normalized(sumstats.chrom)
     rows = np.flatnonzero((pos > 0) & (norm != ""))
-    report = {"n_tested": 0, "agreement": {}, "relation": "unclear",
+    report = {"n_tested": 0, "agreement": {}, "n_matched": {}, "n_matched_loci": {},
+              "relation": "unclear",
               "sumstats_build": None, "reference_build": None}
-    if rows.size == 0:
-        return report
     if rows.size > sample:
         rows = rows[np.linspace(0, rows.size - 1, sample).astype(np.int64)]
+    if rows.size == 0:
+        return report
     report["n_tested"] = int(rows.size)
     reference_keys = np.unique(_locus_keys(_normalized(variants.chrom),
                                            np.asarray(variants.pos, dtype=np.int64)))
@@ -360,20 +378,22 @@ def detect_build(sumstats, variants, *, sample=50_000, cache=None, opener=None):
     if reference_keys.size == 0:
         return report
     chrom = np.asarray(sumstats.chrom)[rows]
-    agreement = {"as_is": _agreement(_locus_keys(norm[rows], pos[rows]), reference_keys)}
+    counts = {"as_is": _agreement(_locus_keys(norm[rows], pos[rows]), reference_keys)}
     for source, target in CHAIN_FILES:
         chain = load_chain(source, target, cache=cache, opener=opener)
         new_chrom, new_pos, _, _ = lift_positions(chain, chrom, pos[rows])
-        agreement[f"{source}->{target}"] = _agreement(_locus_keys(new_chrom, new_pos),
-                                                      reference_keys)
-    report["agreement"] = agreement
-    ranked = sorted(agreement, key=agreement.get, reverse=True)
-    best, runner_up = agreement[ranked[0]], agreement[ranked[1]]
-    if best == 0 or best < DETECTION_MARGIN * runner_up:
+        counts[f"{source}->{target}"] = _agreement(_locus_keys(new_chrom, new_pos), reference_keys)
+    n_matched = {hypothesis: n for hypothesis, (n, _) in counts.items()}
+    n_loci = {hypothesis: n for hypothesis, (_, n) in counts.items()}
+    report.update(agreement={hypothesis: n / rows.size for hypothesis, n in n_matched.items()},
+                  n_matched=n_matched, n_matched_loci=n_loci)
+    best, second = sorted(n_matched, key=n_matched.get, reverse=True)[:2]
+    if (n_loci[best] < _MIN_BUILD_MATCHES
+            or n_matched[best] < DETECTION_MARGIN * n_matched[second]):
         return report
-    if ranked[0] == "as_is":
+    if best == "as_is":
         report["relation"] = "same"
         return report
-    source, target = ranked[0].split("->")
+    source, target = best.split("->")
     report.update(relation="differ", sumstats_build=source, reference_build=target)
     return report

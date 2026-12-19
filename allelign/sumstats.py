@@ -39,18 +39,21 @@ above are documented differences.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
+import gzip
 from itertools import islice
 import json
 import math
 import os
 from pathlib import Path
 import warnings
+import zlib
 
 import numpy as np
 
-from ._common import atomic_text, open_text
+from ._common import _parse_position, atomic_text, open_text
 from .alleles import normalize_chrom
 
 __all__ = ["Sumstats", "read_sumstats", "detect_columns", "inspect_columns",
@@ -203,13 +206,29 @@ def n_eff_case_control(n_case, n_control):
     """
     n_case = np.asarray(n_case, dtype=float)
     n_control = np.asarray(n_control, dtype=float)
-    if np.any(n_case <= 0) or np.any(n_control <= 0):
-        raise ValueError("n_case and n_control must be positive")
+    if (not np.all(np.isfinite(n_case)) or not np.all(np.isfinite(n_control))
+            or np.any(n_case <= 0) or np.any(n_control <= 0)):
+        raise ValueError("n_case and n_control must be positive and finite")
     n = 4.0 / (1.0 / n_case + 1.0 / n_control)
     return float(n) if n.ndim == 0 else n
 
 
+@contextmanager
+def _sumstats_input(path):
+    """Keep the filename on mapping, decoding and compressed-stream errors."""
+    try:
+        with open_text(path) as fh:
+            yield fh
+    except ColumnMappingError as exc:
+        raise ColumnMappingError(f"{path}: {exc}") from exc
+    except (csv.Error, UnicodeDecodeError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def _sniff_delimiter(header_line):
+    if '"' in header_line:
+        # Doubled quotes inside a field change the parity twice.
+        header_line = "".join(header_line.split('"')[::2])
     if "\t" in header_line:
         return "\t"
     if "," in header_line:
@@ -220,22 +239,38 @@ def _sniff_delimiter(header_line):
 def _read_header(fh):
     """``(delimiter, header columns)`` from the first line of ``fh``."""
     first = fh.readline().rstrip("\r\n")
+    if first.lstrip().upper().startswith("###PGS CATALOG SCORING FILE"):
+        raise ColumnMappingError("PGS Catalog score: use read_scoring_file(...)")
+    if first.count('"') % 2:
+        raise csv.Error("line 1: unclosed quote in header")
     delim = _sniff_delimiter(first)
     return delim, _split_fields(first, delim)
 
 
-def _split_fields(line, delim):
+def _split_fields(line, delim, line_number=1):
     """Fields of one line; a delimited line with quotes is read as CSV.
 
     R's ``write.csv`` and ``write.table`` quote the header and character
     columns, so ``"rs1"`` must read as ``rs1`` (and a quoted field may hold
     the delimiter). Unquoted lines keep the plain split.
     """
+    if "\0" in line:
+        raise csv.Error(f"line {line_number}: NUL byte")
     if delim is None:
         return line.split()
     if '"' in line:
-        return next(csv.reader([line], delimiter=delim))
+        try:
+            return next(csv.reader([line], delimiter=delim, strict=True))
+        except csv.Error as exc:
+            raise csv.Error(f"line {line_number}: malformed quoted field ({exc})") from exc
     return line.split(delim)
+
+
+def _duplicate_indices(lower, colmap):
+    """Only duplicate column names need an index to identify the selection."""
+    if len(set(lower)) == len(lower):
+        return {}
+    return {field: i for field, i in colmap.items() if lower.count(lower[i]) > 1}
 
 
 def _build_colmap(header, overrides):
@@ -262,7 +297,8 @@ def _build_colmap(header, overrides):
     layout = {}
     # COVID-HGI's SNP field may carry coordinates from a different build
     # than its CHR/POS columns. Use the stable rsID for this layout.
-    if {"snp", "rsid", "all_inv_var_meta_beta"}.issubset(lower):
+    if ({"snp", "rsid"}.issubset(lower) and any(
+            name.startswith("all_inv_var_meta_") for name in lower)):
         colmap["id"] = lower.index("rsid")
     if "eaf" not in colmap and {"a1", "a2", "af1"}.issubset(lower):
         colmap["eaf"] = lower.index("af1")  # GCTA fastGWA counts A1
@@ -281,66 +317,48 @@ def _build_colmap(header, overrides):
     # harmonised ``hm_`` columns side by side, possibly on different builds and
     # with the effect allele swapped. Use one set consistently: the hm_ set
     # when it has a harmonised effect, the submitted set otherwise.
-    if "hm_effect_allele" in lower and "hm_other_allele" in lower:
-        if "hm_beta" in lower or "hm_odds_ratio" in lower:
-            for field, name in (("ea", "hm_effect_allele"),
-                                ("oa", "hm_other_allele"), ("id", "hm_rsid"),
-                                ("chrom", "hm_chrom"), ("pos", "hm_pos"),
-                                ("eaf", "hm_effect_allele_frequency")):
-                if name in lower:
-                    colmap[field] = lower.index(name)
-            if "hm_beta" in lower:
-                colmap["beta"] = lower.index("hm_beta")
-            else:
-                colmap.pop("beta", None)
-            if "hm_odds_ratio" in lower:
-                colmap["or"] = lower.index("hm_odds_ratio")
-            else:
-                colmap.pop("or", None)
-            # The submitted frequency counts the submitted effect allele, which
-            # harmonisation may have swapped: without its hm_ counterpart it
-            # would describe the other allele on those rows.
-            if ("hm_effect_allele_frequency" not in lower
-                    and colmap.get("eaf") is not None):
-                del colmap["eaf"]
-                layout["eaf_dropped"] = (
-                    "hm_ columns without hm_effect_allele_frequency; the "
-                    "submitted frequency may count the other allele")
-            layout["gwas_catalog_harmonised"] = True
+    hm_alleles = "hm_effect_allele" in lower and "hm_other_allele" in lower
+    if hm_alleles and ("hm_beta" in lower or "hm_odds_ratio" in lower):
+        for field, name in (("ea", "hm_effect_allele"),
+                            ("oa", "hm_other_allele"), ("id", "hm_rsid"),
+                            ("chrom", "hm_chrom"), ("pos", "hm_pos"),
+                            ("eaf", "hm_effect_allele_frequency")):
+            if name in lower:
+                colmap[field] = lower.index(name)
+        if "hm_beta" in lower:
+            colmap["beta"] = lower.index("hm_beta")
         else:
-            for field in ("ea", "oa", "id", "chrom", "pos", "eaf"):
-                if (colmap.get(field) is not None
-                        and lower[colmap[field]].startswith("hm_")):
-                    del colmap[field]
+            colmap.pop("beta", None)
+        if "hm_odds_ratio" in lower:
+            colmap["or"] = lower.index("hm_odds_ratio")
+        else:
+            colmap.pop("or", None)
+        # The submitted frequency counts the submitted effect allele, which
+        # harmonisation may have swapped: without its hm_ counterpart it
+        # would describe the other allele on those rows.
+        if ("hm_effect_allele_frequency" not in lower
+                and colmap.get("eaf") is not None):
+            del colmap["eaf"]
+            layout["eaf_dropped"] = (
+                "hm_ columns without hm_effect_allele_frequency; the "
+                "submitted frequency may count the other allele")
+        layout["gwas_catalog_harmonised"] = True
+    else:
+        # Without a complete set, ignore every automatic hm_ selection,
+        # including a lone hm_standard_error. Overrides are applied below.
+        dropped = []
+        for field in ("ea", "oa", "beta", "or", "eaf", "id", "chrom", "pos", "se"):
+            if field in colmap and lower[colmap[field]].startswith("hm_"):
+                dropped.append(lower[colmap.pop(field)])
+        if hm_alleles:
             layout["gwas_catalog_harmonised_ignored"] = (
                 "no hm_beta or hm_odds_ratio; the submitted columns are used")
-    else:
-        # Without both harmonised alleles there is no complete hm_ set, and
-        # mixing an hm_ allele or effect with a submitted one can attach an
-        # effect to the wrong allele. Use the submitted columns only; a field
-        # they lack must then be mapped explicitly.
-        dropped = [lower[colmap[field]] for field in
-                   ("ea", "oa", "beta", "or", "eaf", "id", "chrom", "pos")
-                   if colmap.get(field) is not None
-                   and lower[colmap[field]].startswith("hm_")]
-        if dropped:
-            for field in ("ea", "oa", "beta", "or", "eaf", "id", "chrom", "pos"):
-                if (colmap.get(field) is not None
-                        and lower[colmap[field]].startswith("hm_")):
-                    del colmap[field]
+        elif dropped:
             layout["gwas_catalog_partial_harmonised"] = (
                 "hm_ columns without both hm_effect_allele and "
                 "hm_other_allele are ignored: " + ", ".join(dropped))
-    # PLINK2 --glm: A1 is the tested allele, which may be REF or ALT.
-    if (colmap.get("ea") is not None and lower[colmap["ea"]] == "a1"
-            and colmap.get("oa") is not None and lower[colmap["oa"]] == "ref"):
-        if "omitted" in lower:
-            colmap["oa"] = lower.index("omitted")
-            layout["plink2_omitted"] = True
-        elif "alt" in lower:
-            layout["plink2_alt"] = lower.index("alt")
     # PGC daner files: the A1 frequency in controls, FRQ_U_<n>.
-    if "eaf" not in colmap:
+    if "eaf" not in colmap and not layout.get("gwas_catalog_harmonised"):
         for i, h in enumerate(lower):
             if h.startswith("frq_u_"):
                 colmap["eaf"] = i
@@ -351,13 +369,14 @@ def _build_colmap(header, overrides):
         layout["variant_string"] = lower.index("variant")
 
     # Explicit overrides win (a column name or a zero-based index).
+    indexed = set()
     for field, col in overrides.items():
         if field not in COLUMN_ALIASES:
             raise ColumnMappingError(
                 f"unknown sumstats field {field!r}; choose one of "
                 + ", ".join(COLUMN_ALIASES))
         # A bare digit string (``--column beta=3``) is a zero-based index.
-        if isinstance(col, str) and col.strip().isdigit():
+        if isinstance(col, str) and col.strip().isdecimal():
             col = int(col.strip())
         if isinstance(col, (int, np.integer)) and not isinstance(col, bool):
             i = int(col)
@@ -366,6 +385,7 @@ def _build_colmap(header, overrides):
                     f"sumstats column override {field}={i} is out of range for "
                     f"a {len(header)}-column file (indices are zero-based)")
             colmap[field] = i
+            indexed.add(field)
         else:
             name = str(col).strip().lower()
             if name not in lower:
@@ -378,8 +398,43 @@ def _build_colmap(header, overrides):
     if "beta" in overrides and "or" not in overrides:
         colmap.pop("or", None)
     if "oa" in overrides or "ea" in overrides:
-        layout.pop("plink2_alt", None)
         layout.pop("variant_string", None)
+    # PLINK2 --glm resolves the other allele against the *selected* tested
+    # allele, including a renamed A1. An explicit OA always wins.
+    ea = lower[colmap["ea"]] if "ea" in colmap else None
+    if ("oa" not in overrides and "oa" in colmap and lower[colmap["oa"]] == "ref"
+            and (ea == "a1" or ("ea" in overrides and ea not in ("ref", "alt")))):
+        if "omitted" in lower:
+            colmap["oa"] = lower.index("omitted")
+            layout["plink2_omitted"] = True
+        elif "alt" in lower:
+            layout["plink2_alt"] = lower.index("alt")
+    selected = dict(colmap)
+    for field in ("plink2_alt", "variant_string"):
+        if field in layout:
+            selected[field] = layout[field]
+    for field, i in _duplicate_indices(lower, selected).items():
+        if field not in indexed:
+            raise ColumnMappingError(
+                f"duplicate column {header[i]!r} selected for {field}; "
+                "specify a zero-based column index")
+    if overrides:
+        # Beta and its OR fallback must count the same allele as EA and EAF.
+        # A partial deposit can still be rescued by explicitly mapping its
+        # hm_ effect and EA when its only other allele is the submitted OA.
+        fields = ["ea", "oa", "beta", "or", "eaf"]
+        if ("hm_other_allele" not in lower and "ea" in overrides
+                and "oa" not in overrides and ("beta" in overrides or "or" in overrides)):
+            fields.remove("oa")
+        indices = [colmap[field] for field in fields if field in colmap]
+        if len({lower[i].startswith("hm_") for i in indices}) > 1:
+            raise ColumnMappingError(
+                "cannot mix submitted and harmonised directional columns: "
+                + ", ".join(header[i] for i in indices))
+        if layout.get("gwas_catalog_harmonised") and not ea.startswith("hm_"):
+            del layout["gwas_catalog_harmonised"]
+            layout.pop("eaf_dropped", None)
+            layout["gwas_catalog_submitted_effect"] = True
     if colmap.get("ea") is not None and colmap.get("ea") == colmap.get("oa"):
         raise ColumnMappingError(
             "ea and oa resolve to the same column; specify both allele columns")
@@ -475,9 +530,9 @@ def detect_columns(path, **col_overrides):
     reference, as in :func:`read_sumstats`.
     """
     path, _provenance = _resolve_source(path)
-    with open_text(path) as fh:
+    with _sumstats_input(path) as fh:
         _delim, header = _read_header(fh)
-    colmap, _layout = _build_colmap(header, col_overrides)
+        colmap, _layout = _build_colmap(header, col_overrides)
     return header, {field: header[i] for field, i in colmap.items()}
 
 
@@ -494,18 +549,18 @@ def inspect_columns(path, *, n_eff=None, n_cases=None, n_controls=None,
     """
     forced_n = _n_arguments(n_eff, n_cases, n_controls, col_overrides)
     path, provenance = _resolve_source(path)
-    with open_text(path) as fh:
+    with _sumstats_input(path) as fh:
         delim, header = _read_header(fh)
         colmap, layout = _build_colmap(header, col_overrides)
         effects = {field: colmap[field] for field in ("beta", "or") if field in colmap}
         pending = effects.copy()
         n_sampled = 0
-        for raw in (islice(fh, 100) if effects else ()):
+        for line_number, raw in enumerate(islice(fh, 100) if effects else (), 2):
             text = raw.rstrip("\r\n")
             if not text:
                 continue
             n_sampled += 1
-            cells = text.split(delim) if delim else text.split()
+            cells = _split_fields(text, delim, line_number)
             for field, index in effects.items():
                 if field in pending and index < len(cells):
                     effect = _to_float(cells[index])
@@ -513,8 +568,8 @@ def inspect_columns(path, *, n_eff=None, n_cases=None, n_controls=None,
                         del pending[field]
             if not pending:
                 break
-    lower = [h.strip().lower() for h in header]
-    source, detail = _n_plan(colmap, lower, col_overrides, forced_n)
+        lower = [h.strip().lower() for h in header]
+        source, detail = _n_plan(colmap, lower, col_overrides, forced_n)
     missing = []
     if "variant_string" not in layout:
         missing += [f for f in ("ea", "oa") if f not in colmap]
@@ -531,6 +586,9 @@ def inspect_columns(path, *, n_eff=None, n_cases=None, n_controls=None,
                        for k, v in layout.items()},
             "n_source": source if detail is None else f"{source}:{detail}",
             "missing": missing}
+    duplicates = _duplicate_indices(lower, colmap)
+    if duplicates:
+        info["column_indices"] = duplicates
     if source == "column" and detail in _N_COLUMN_SCALE:
         info["n_scale"] = _N_COLUMN_SCALE[detail]
     if n_sampled and pending:
@@ -565,19 +623,32 @@ def _z_from_log_tail(log_tail):
     return z
 
 
+_MIN_NORMAL = float(np.finfo(float).tiny)
+
+
+def _z_from_central_mass(mass):
+    """Invert erf(z/sqrt(2)) near zero without subtracting nearly equal floats."""
+    # Revert y = z - z^3/6 + z^5/40 - ... . For y < .003 the omitted
+    # term changes z by less than 2e-17 in relative terms.
+    y = math.sqrt(math.pi / 2) * mass
+    return y * (1 + y*y * (1/6 + 7/120 * y*y))
+
+
 def _two_sided_z(token):
     """Two-sided normal z from a p-value token, without underflow."""
     from statistics import NormalDist
     p = _to_float(token)
-    if 0 < p < 1 and p / 2 > 0:
+    if _MIN_NORMAL <= p < .999:
         return -NormalDist().inv_cdf(p / 2)
-    if p != 0 and not (0 < p < 1):
+    if not 0 <= p <= 1:
         return math.nan
     from decimal import Decimal, InvalidOperation
     try:
         value = Decimal(str(token))
         if not value.is_finite() or not 0 < value < 1:
             return math.nan
+        if p >= .999:
+            return _z_from_central_mass(float(1 - value))
         log_tail = float(value.ln()) - math.log(2.)
     except (InvalidOperation, ValueError, OverflowError):
         return math.nan
@@ -590,56 +661,54 @@ def _z_from_log10p(token):
     x = _to_float(token)
     if not math.isfinite(x) or x <= 0:
         return math.nan
+    if x < .001:
+        return _z_from_central_mass(-math.expm1(-x * math.log(10.)))
     if x < 300:
         return -NormalDist().inv_cdf(10.0 ** (-x) / 2)
     return _z_from_log_tail(-x * math.log(10.) - math.log(2.))
 
 
-def _coords_from_id(token):
-    """``(chrom, pos)`` packed in a ``CHR:POS[:...]`` id, or ``None``."""
-    head, sep, rest = str(token).partition(":")
-    if not sep:
-        return None
-    pos_text = rest.partition(":")[0]
-    chrom = head[3:] if head.lower().startswith("chr") else head
-    chrom = chrom.strip().upper()
-    if chrom.isdigit():
-        if not 1 <= int(chrom) <= 22:
+_PACKED_CHROMS = {str(i): str(i) for i in range(1, 23)}
+_PACKED_CHROMS.update({c: c for c in ("X", "Y", "M", "MT")})
+
+
+def _coords_from_id(token, want_pos=True):
+    """Recognise only plain CHR:POS[:...] ids. Reuse canonical labels."""
+    head, _, rest = token.partition(":")
+    chrom = _PACKED_CHROMS.get(head)
+    if chrom is None:
+        head = (head[3:] if head.lower().startswith("chr") else head).strip().upper()
+        if head.isdecimal():
+            head = str(_parse_position(head))
+        chrom = _PACKED_CHROMS.get(head)
+        if chrom is None:
             return None
-        chrom = str(int(chrom))
-    elif chrom not in ("X", "Y", "M", "MT"):
+    digits = rest.partition(":")[0]
+    if not digits.isdecimal():
         return None
-    if not pos_text.isdigit() or int(pos_text) == 0:
-        return None
-    return chrom, int(pos_text)
+    if not want_pos:  # Never convert an unused, potentially oversized BP.
+        return chrom, 0
+    pos = _parse_position(digits)
+    return (chrom, pos) if pos else None
 
 
 def _fill_coords_from_id(ss, want_chrom, want_pos):
-    """Fill missing chrom/pos from packed ids in place; count of rows filled.
-
-    Only the missing fields are touched, and a token that is not plainly
-    ``CHR:POS`` keeps the empty coordinate: a guessed position is worse
-    than a missing one. A 100-id probe keeps rsID-only files off the loop.
-    """
-    ids = np.asarray(ss.id, dtype=object)
-    # A colon anywhere, not just in the first rows: rsID-only files skip the
-    # loop, files whose packed ids start late do not.
-    if not any(":" in str(token) for token in ids):
+    """Fill the parser's fresh blank columns in place, preserving supplied ones."""
+    ids = ss.id
+    # A packed id can first appear arbitrarily late in an rsID file.
+    if not any(":" in token for token in ids):
         return 0
-    chrom = np.empty(len(ids), dtype=object)
-    chrom[:] = ""
-    pos = np.zeros(len(ids), dtype=np.int64)
+    chrom, pos = ss.chrom, ss.pos
     filled = 0
     for i, token in enumerate(ids):
-        coords = _coords_from_id(token)
+        coords = _coords_from_id(token, want_pos)
         if coords is None:
             continue
-        chrom[i], pos[i] = coords
+        if want_chrom:
+            chrom[i] = coords[0]
+        if want_pos:
+            pos[i] = coords[1]
         filled += 1
-    if want_chrom:
-        ss.chrom = chrom
-    if want_pos:
-        ss.pos = pos
     return filled
 
 
@@ -651,9 +720,9 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
     ----------
     path : str or path-like
         Delimited text (tab, comma or whitespace, auto-detected), optionally
-        gzip/bgzip compressed. Fields are split on that delimiter with no
-        CSV quoting: a comma inside a field shifts the later columns, so use
-        tabs when a field can contain a comma. A bare source reference
+        gzip/bgzip compressed. Tab- and comma-delimited files support CSV
+        quoting, including delimiters inside a field. Each record must fit
+        on one line. A bare source reference
         (``GCST006630``, ``FINNGEN:R11:I9_AF``, ...) that is not an existing
         local file is downloaded once into the cache of
         :mod:`allelign.download` and read from there; ``parse_log["source"]``
@@ -662,7 +731,10 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
         A number **overrides** any per-variant N and flattens every row to that
         constant (the low-level escape hatch; :func:`anchor_n_eff` instead keeps
         a column's pattern and rescales its median). A string names the
-        per-variant N column (or its zero-based index).
+        per-variant N column (or its zero-based index). The column name
+        ``all_inv_var_meta_effective`` always implies COVID-HGI's quarter-scale
+        convention, even when selected explicitly. The reader multiplies it
+        by four and records the factor in ``parse_log["n_eff_scale"]``.
     n_cases, n_controls : float or str, optional
         Numbers give a constant effective N ``4/(1/n_cases + 1/n_controls)``.
         Strings name per-variant case and control count columns.
@@ -671,7 +743,9 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
         column is NaN instead.
     **col_overrides
         Force a field to a column by name or zero-based index, e.g.
-        ``read_sumstats(path, ea="A1", beta="effect")``.
+        ``read_sumstats(path, ea="A1", beta="effect")``. Duplicate names
+        require an index. In GWAS Catalog files keep the alleles, effect
+        columns and frequency on the same orientation.
 
     When a ``TEST`` column is present, only ``ADD`` and ``ADD-CONDTL`` rows
     are retained. Covariate, interaction, non-additive and unknown tests are
@@ -679,7 +753,7 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
     """
     forced_n = _n_arguments(n_eff, n_cases, n_controls, col_overrides)
     path, provenance = _resolve_source(path)
-    with open_text(path) as fh:
+    with _sumstats_input(path) as fh:
         delim, header = _read_header(fh)
         colmap, layout = _build_colmap(header, col_overrides)
         lower = [h.strip().lower() for h in header]
@@ -720,6 +794,9 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
                 if filled:
                     log["coords_from_id"] = filled
             log["columns"] = {field: header[i] for field, i in colmap.items()}
+            duplicates = _duplicate_indices(lower, colmap)
+            if duplicates:
+                log["column_indices"] = duplicates
             if "test" in colmap:
                 log["accepted_test_values"] = sorted(_ADDITIVE_TESTS)
                 if log["n_dropped_test"]:
@@ -770,13 +847,14 @@ def read_sumstats(path, *, n_eff=None, n_cases=None, n_controls=None,
         if kernels is None or not os.path.isfile(path):
             return finish(_parse_rows_python(fh, delim, colmap, layout, plan))
         try:
-            return finish(_parse_rows_jit(fh, delim, colmap, plan, kernels))
+            parsed = _parse_rows_jit(fh, delim, colmap, plan, kernels)
+        except (csv.Error, UnicodeDecodeError, EOFError, OSError, zlib.error):
+            raise  # Replaying a corrupt file cannot repair it.
         except Exception:
-            # Anything the compiled path cannot reproduce exactly replays the
-            # whole body through the reference loop, which then returns -- or
-            # raises -- what it always does.
-            pass
-    with open_text(path) as fh:
+            pass  # Replay a failed compilation through the reference loop.
+        else:
+            return finish(parsed)
+    with _sumstats_input(path) as fh:
         fh.readline()
         return finish(_parse_rows_python(fh, delim, colmap, layout, plan))
 
@@ -808,23 +886,6 @@ def _case_control_n(nca, nco):
 
 _BLOCK_CHARS = 1 << 22
 _JIT_MIN_CHARS = 1 << 21
-_INT64_LIMIT = float(2 ** 63)
-
-
-def _usable_position(posf):
-    """Mask of positions that are finite, integral and inside int64.
-
-    Anything else is missing (0), like ``NA``: a fractional ``10001.9`` is a
-    corrupt coordinate, not locus 10001.
-    """
-    with np.errstate(invalid="ignore"):
-        return (np.isfinite(posf) & (np.floor(posf) == posf)
-                & (np.abs(posf) < _INT64_LIMIT))
-
-
-def _position(value):
-    return (int(value) if math.isfinite(value) and value.is_integer()
-            and abs(value) < _INT64_LIMIT else 0)
 _POW10 = np.array([float(10 ** k) for k in range(23)])   # all exact doubles
 
 
@@ -1030,18 +1091,17 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
 
     def reference(text):
         return _parse_rows_python(text.split("\n"), delim, colmap, {}, plan,
-                                  _pool=pool_dict)
+                                  _pool=pool_dict, _first_line=line_number)
 
-    def block(text):
-        if (len(text) < _JIT_MIN_CHARS or not text.endswith("\n")
-                or not text.isascii() or '"' in text):
+    def block(text, nlines):
+        if (len(text) < _JIT_MIN_CHARS or not text.isascii()
+                or '"' in text or "\0" in text):
             return reference(text)
         b = np.frombuffer(text.encode("ascii"), dtype=np.uint8)
         first_line = text[:text.index("\n")]
         k0 = len(first_line.split(delim) if delim else first_line.split())
         if not first_line or k0 < nfields:
             return reference(text)
-        nlines = text.count("\n")
         starts = np.empty((k0, nlines), dtype=np.int64)
         ends = np.empty((k0, nlines), dtype=np.int64)
         m = tokenize(b, dcode, starts, ends)
@@ -1115,16 +1175,16 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
         need = np.isnan(se) & ~np.isnan(beta)
         if need.any() and i_pval is not None:
             p = floats(i_pval)
-            if np.any(p[need] < np.finfo(float).tiny):
-                return reference(text)
-            need &= (p > 0) & (p < 1) & (beta != 0)
+            need &= (p >= 0) & (p <= 1) & (beta != 0)
             for k in np.flatnonzero(need).tolist():
-                half = float(p[k]) / 2.0
-                if half > 0.0:
-                    z = -_inv_cdf(half)
-                    if math.isfinite(z) and z > 0:
-                        se[k] = abs(float(beta[k])) / z
-                        n_se_from_p += 1
+                value = float(p[k])
+                if _MIN_NORMAL <= value < .999:
+                    z = -_inv_cdf(value / 2)
+                else:
+                    z = _two_sided_z(text[starts[i_pval, k]:ends[i_pval, k]])
+                if math.isfinite(z) and z > 0:
+                    se[k] = abs(float(beta[k])) / z
+                    n_se_from_p += 1
             need = np.isnan(se) & ~np.isnan(beta)
         if need.any() and i_log10p is not None:
             rows = np.flatnonzero(need & (beta != 0))
@@ -1134,8 +1194,18 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
                     se[k] = abs(float(beta[k])) / z
                     n_se_from_p += 1
         if i_pos is not None:
-            posf = floats(i_pos)
-            pos = np.where(_usable_position(posf), posf, 0.0).astype(np.int64)
+            # A <=15-digit decimal cannot round a fraction onto an integer.
+            # Larger mantissas and integers beyond exact double precision
+            # need the original text, never an intermediate rounded float.
+            start, end = starts[i_pos, :m], ends[i_pos, :m]
+            posf = np.zeros(m)
+            ok = np.empty(m, dtype=np.bool_)
+            parse_decimal(b, start, end, _POW10, posf, ok)
+            ok &= posf < 2**53
+            valid = ok & (posf > 0) & (posf == np.floor(posf))
+            pos = np.where(valid, posf, 0).astype(np.int64)
+            for k in np.flatnonzero(~ok).tolist():
+                pos[k] = _parse_position(text[start[k]:end[k]])
         else:
             pos = np.zeros(m, dtype=np.int64)
 
@@ -1172,18 +1242,21 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
         )
 
     pieces = []
+    line_number = 2
     carry = ""
     while True:
         text = fh.read(_BLOCK_CHARS)
         if not text:
             if carry:
-                pieces.append(block(carry))
+                pieces.append(reference(carry))
             break
         text = carry + text
         cut = text.rfind("\n") + 1
         carry = text[cut:]
         if cut:
-            pieces.append(block(text[:cut]))
+            nlines = text.count("\n")
+            pieces.append(block(text[:cut], nlines))
+            line_number += nlines
     if not pieces:
         return reference("")
     if len(pieces) == 1:
@@ -1204,7 +1277,7 @@ def _parse_rows_jit(fh, delim, colmap, plan, kernels):
     return Sumstats(**fields, parse_log=parse_log)
 
 
-def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
+def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None, _first_line=2):
     """Reference row-at-a-time parser for the body lines of ``fh``.
 
     The semantic definition of a sumstats row, and the fallback for
@@ -1249,12 +1322,12 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
     pool = _pool.setdefault
     isnan, isfinite, nan = math.isnan, math.isfinite, math.nan
 
-    for raw in fh:
+    for line_number, raw in enumerate(fh, _first_line):
         raw = raw.rstrip("\r\n")
         if not raw:
             continue
         n_input += 1
-        f = _split_fields(raw, delim)
+        f = _split_fields(raw, delim, line_number)
         if len(f) < nfields:                 # pad once, not per field
             f = f + [""] * (nfields - len(f))
         if i_test is not None and f[i_test].strip().upper() not in _ADDITIVE_TESTS:
@@ -1299,7 +1372,7 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
                     norm = variant_chroms[c] = normalize_chrom(c)
                 chrom_add(pool(norm, norm))
             if i_pos is None:
-                pos_add(_position(_to_float(p_tok)))
+                pos_add(_parse_position(p_tok))
             ea = alt.strip().upper()
             oa = ref.strip().upper()
         else:
@@ -1312,7 +1385,7 @@ def _parse_rows_python(fh, delim, colmap, layout, plan, _pool=None):
             chrom_add(pool(c, c))
         if i_var is None or i_pos is not None:
             # A blank / non-numeric position is missing (0), not an error.
-            pos_add(_position(_to_float(f[i_pos])) if i_pos is not None else 0)
+            pos_add(_parse_position(f[i_pos]) if i_pos is not None else 0)
         id_add(f[i_id] if i_id is not None else "")
         ea_add(pool(ea, ea))
         oa_add(pool(oa, oa))
@@ -1359,7 +1432,7 @@ def rescale_n_eff(ss, target):
     ``ss.n_eff`` is rescaled **in place** by ``min(1, target / median)`` over
     its usable (finite, positive) values: the column's relative pattern is
     kept, values are never scaled up (a per-variant N below the target is a
-    measurement, not a deficit) and unusable rows stay NaN. Returns the
+    measurement, not a deficit). Unusable entries retain their input values. Returns the
     transform record, or ``None`` when no value is usable.
     """
     value = _n_eff_scalar_value(target)

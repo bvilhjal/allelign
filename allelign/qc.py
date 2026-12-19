@@ -21,6 +21,8 @@ Ported from ldpred3 (file and reference checks) and bipred (long-range LD).
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 from . import status as _st
@@ -60,8 +62,8 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
     max_chisq : float, optional
         Drop rows with ``(beta/se)^2 > max_chisq``; ``None`` disables it.
     drop_duplicates : bool, default True
-        Drop every row whose id (or chrom:pos:alleles when the id is missing)
-        occurs more than once.
+        Drop every row whose id occurs more than once. Without an id use
+        chromosome, position and the unordered pair of alleles.
     status : int8 array, optional
         Stamped with the first filter that rejected each row. The log's
         ``n_drop_nonfinite`` also counts the non-positive-N rows the status
@@ -108,7 +110,10 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
         if bad:
             keys = list(ids)
             for i in bad:
-                keys[i] = (str(ss.chrom[i]), int(ss.pos[i]), ss.ea[i], ss.oa[i])
+                a, b = ss.ea[i], ss.oa[i]
+                if a > b:
+                    a, b = b, a
+                keys[i] = (str(ss.chrom[i]), int(ss.pos[i]), a, b)
         else:
             keys = ids
         seen_once, repeated = set(), set()
@@ -124,8 +129,12 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
         keep &= ~dup
 
     if np.any(valid_n):
-        anchor = (float(np.median(n_eff[valid_n])) if min_n_anchor == "median"
-                  else float(np.max(n_eff[valid_n])))
+        sizes = n_eff[valid_n]
+        anchor = float(np.median(sizes) if min_n_anchor == "median" else np.max(sizes))
+        if min_n_anchor == "max" and anchor / 2 > np.median(sizes):
+            warnings.warn("Maximum N exceeds twice the median. Check for an "
+                          "outlier before filtering on the maximum.", stacklevel=2)
+        del sizes
         bad = n_eff < (min_n_ratio * anchor)
         log["n_drop_lowN"] = int((keep & bad).sum())
         log["n_anchor"] = min_n_anchor
@@ -148,9 +157,9 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
         keep &= ~bad
 
     if max_chisq is not None:
-        with np.errstate(divide="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             chisq = (beta / se) ** 2
-        bad = np.isfinite(chisq) & (chisq > max_chisq)
+        bad = chisq > max_chisq
         log["n_drop_chisq_outlier"] = int((keep & bad).sum())
         _st.mark(status, _st.CHISQ_OUTLIER, bad)
         keep &= ~bad
@@ -412,6 +421,10 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
                  anchor_bins=50, info=None):
     """Recover per-variant effective N from ``se`` and frequency.
 
+    Prefer the aligned study frequency for ``af_ref``. Sampling noise in a
+    small external panel inflates the upper quantile of information and
+    can depress the N estimates. Supply a finite positive ``n_total``.
+
     An information proxy adapted from Prive et al. (2022, eqs. 4-5), who also
     keep a squared-effect term and use trait-specific scales:
     ``x_j = 1 / (se_j^2 2 f_j (1-f_j))`` is proportional to ``N_j`` for weak
@@ -436,7 +449,9 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
     """
     se = np.asarray(se, dtype=float)
     af_ref = np.asarray(af_ref, dtype=float)
-    n_total = float(n_total)
+    n_total = finite_control("n_total", n_total)
+    if n_total <= 0:
+        raise ValueError("n_total must be positive")
     anchor_quantile = finite_control("anchor_quantile", anchor_quantile,
                                      lower=0.0, upper=1.0)
     anchor_bins = integer_at_least("anchor_bins", anchor_bins, 1)
@@ -498,8 +513,8 @@ def genomic_control_factor(intercept, intercept_se, *, min_z=2.0,
 
     Genomic control inflates SE by ``sqrt(lambda)`` while leaving beta fixed, so
     a GC-corrected file regresses to an LDSC intercept near ``1/lambda < 1``.
-    When deflation is established (``(1 - intercept)/se >= min_z`` on at least
-    ``min_variants`` variants) return ``sqrt(intercept)`` to multiply SE by.
+    When ``(1 - intercept)/se >= min_z`` return ``sqrt(intercept)`` to multiply
+    SE by. The minimum variant count applies only if ``n_variants`` is supplied.
     Intercepts above one are never rescaled (possible confounding).
     """
     intercept = float(intercept)

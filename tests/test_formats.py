@@ -176,7 +176,7 @@ def test_harmonised_alleles_without_harmonised_effect_use_the_submitted_set(tmp_
                      "beta\tse\tn\nrs1\tA\tG\t0.1\t0.01\t900\n", name="b.txt")
     with pytest.raises(ValueError, match="allele column"):
         read_sumstats(only_hm)
-    with pytest.raises(ColumnMappingError):
+    with pytest.raises(ColumnMappingError, match="nope"):
         read_sumstats(only_hm, ea="nope")
 
 
@@ -312,9 +312,9 @@ def test_scalar_case_control_counts(tmp_path):
     path = _write(tmp_path, "SNP\tA1\tA2\tBETA\tSE\nrs1\tA\tG\t0.1\t0.01\n")
     ss = read_sumstats(path, n_cases=2000, n_controls=8000)
     assert ss.n_eff[0] == pytest.approx(n_eff_case_control(2000, 8000))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="given together"):
         read_sumstats(path, n_cases=2000)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="no sample-size"):
         read_sumstats(path)
     assert np.isnan(read_sumstats(path, require_n=False).n_eff[0])
 
@@ -328,7 +328,7 @@ def test_n_eff_case_control_balanced_imbalanced_arrays_and_rejection():
     # arrays
     n = n_eff_case_control(np.array([5000, 1000]), np.array([5000, 9000]))
     assert np.allclose(n, [10000, 4 / (1 / 1000 + 1 / 9000)])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="positive"):
         n_eff_case_control(0, 100)
 
 

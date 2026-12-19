@@ -192,7 +192,7 @@ def test_genomic_inflation():
     p = np.array([erfc(abs(v) / sqrt(2)) for v in z[:20_000]])
     assert genomic_inflation(pval=p) == pytest.approx(genomic_inflation(z[:20_000]),
                                                       rel=1e-6)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="exactly one"):
         genomic_inflation()
 
 
@@ -562,7 +562,7 @@ def test_af_concordance_keeps_untestable_and_validates():
         af_concordance_mask(af_gwas[:2], af_ref)
     for kwargs in ({"max_af_diff": 0.0}, {"max_af_diff": 1.5},
                    {"max_drop_frac": 0.0}, {"max_drop_frac": 2.0}):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="max_af_diff|max_drop_frac"):
             af_concordance_mask(af_gwas, af_ref, **kwargs)
 
 

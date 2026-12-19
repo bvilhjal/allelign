@@ -1,5 +1,6 @@
 """PLINK .bed reading and the LD screen with LD from reference genotypes."""
 
+import json
 import warnings
 
 import numpy as np
@@ -133,7 +134,7 @@ def test_genotype_screen_equals_the_block_screen_and_catches_a_flip(tmp_path):
 
 def test_genotype_screen_validates_its_inputs(tmp_path):
     bed = Bed(_fileset(tmp_path, _ld_genotypes(n=40, m=60)))
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="allelign.Bed"):
         ld_consistency_screen_genotypes(object(), [0], [1.0])
     with pytest.raises(ValueError, match="same length"):
         ld_consistency_screen_genotypes(bed, [0, 1], [1.0])
@@ -163,7 +164,8 @@ def test_cli_align_ld_screen_marks_the_flipped_variant(tmp_path, capsys):
         warnings.simplefilter("ignore", RuntimeWarning)
         assert main(["align", str(gwas), "--reference", f"{prefix}.bim",
                      "-o", str(out), "--min-maf", "0", "--ld-screen",
-                     "--ld-block-size", "100", "--status-out", str(status)]) == 0
+                     "--ld-block-size", "100", "--ncores", "2", "--status-out", str(status)]) == 0
+    assert json.loads((tmp_path / "aligned.tsv.log.json").read_text())["ld_screen"]["ncores"] == 2
     rows = [line.split("\t") for line in status.read_text().splitlines()[1:]]
     reasons = {r[0]: r[6] for r in rows}
     assert reasons["rs80"] == "dentist_outlier"

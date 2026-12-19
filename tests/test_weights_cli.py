@@ -35,6 +35,7 @@ def test_pgs_export_differs_from_frozen_score_by_one_constant(tmp_path):
     write_pgs_scoring_file(out, wt, genome_build="GRCh37", pgs_id="T1")
     sf = read_scoring_file(out)
     assert sf.meta["genome_build"] == "GRCh37" and sf.pgs_id == "T1"
+    np.testing.assert_array_equal(sf.weight, wt.weight / wt.sd_ref)
     assert sf.meta["sd_source"] == "empirical"
     text = out.read_text()
     assert f"#variants_number={len(wt)}" in text
@@ -231,7 +232,7 @@ def test_reference_readers(tmp_path):
     with pytest.raises(ValueError, match="line 1 has 4 fields"):
         read_pvar(short)
     assert len(read_variants(bim)) == 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="expected a .bim"):
         read_variants(tmp_path / "r.txt")
 
 
@@ -241,7 +242,7 @@ def test_build_check():
     assert check_build(None, "GRCh38")["status"] == "unchecked"
     with pytest.raises(BuildMismatchError, match="liftOver"):
         check_build("GRCh38", "hg19")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown"):
         normalize_build("hg17")
 
 
@@ -605,7 +606,7 @@ def test_id_index_behaves_like_the_dict_of_row_lists():
     assert plain["rs2"] == plain.get("rs2") == plain.rows("rs2") == [1] and len(plain) == 3
     assert plain.get("rs4") is None and plain.rows("rs4") is None and "rs4" not in plain
     assert (plain.lookup("rs1"), plain.lookup("rs2"), plain.lookup("rs4")) == (-2, 1, -1)
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="\\."):
         plain["."]
     both = variant_indices(table(alt))[1]
     assert both == {"rs1": [0, 2, 5, 6], "a1": [0], "rs2": [1], "a3": [2], "a4": [3], "rs9": [4],
@@ -614,3 +615,61 @@ def test_id_index_behaves_like_the_dict_of_row_lists():
         chrom=np.array(["1"] * 3, dtype=object), id=np.array(["x", "", "z"]), pos=np.arange(3),
         a1=np.array(["A"] * 3, dtype=object), a2=np.array(["G"] * 3, dtype=object)).freeze())[1]
     assert unique == {"x": [0], "z": [2]}
+
+
+def test_weight_positions_are_exact_int64(tmp_path):
+    path = tmp_path / "weights"
+    fields = dict(id=["r"], chrom=["1"], effect_allele=["A"], other_allele=["G"],
+                  weight=[.5])
+    for pos in (0, 2**53 + 1, 2**63 - 1):
+        write_weights(path, pos=[pos], **fields)
+        assert read_weights(path).pos.tolist() == [pos]
+    for token in ("120.0000000000000001", "9223372036854775808", "1.5", "bad"):
+        with pytest.raises(ValueError, match="pos"):
+            write_weights(path, pos=[token], **fields)
+        path.write_text(f"ID CHR POS A1 A2 WEIGHT\nr 1 {token} A G 0.5\n")
+        with pytest.raises(ValueError, match="pos"):
+            read_weights(path)
+
+
+@pytest.mark.parametrize(("override", "message"), [
+    ({"id": [["r"]]}, "one-dimensional"), ({"weight": [0, 1]}, "equal lengths"),
+    ({"id": [None]}, "missing or empty"), ({"other_allele": [" "]}, "missing or empty"),
+    ({"weight": ["bad"]}, "weight must"), ({"weight": [np.inf]}, "weight must"),
+    ({"af": [.5]}, "provided together"), ({"af": [.3], "sd": []}, "length 1"),
+    ({"af": ["bad"], "sd": [1]}, "af must"), ({"af": [.5], "sd": [np.nan]}, "sd must"),
+    ({"af": [1.01], "sd": [1]}, "af must"), ({"af": [.5], "sd": [-1]}, "sd must"),
+])
+def test_bad_weight_columns_do_not_create_output(tmp_path, override, message):
+    fields = dict(id=["r"], chrom=["1"], pos=[1], effect_allele=["A"],
+                  other_allele=["G"], weight=[.5])
+    path = tmp_path / "weights"
+    with pytest.raises(ValueError, match=message):
+        write_weights(path, **{**fields, **override})
+    assert not path.exists()
+
+
+def test_sumstats_views_and_incomplete_score_at_repeated_id(tmp_path):
+    path = tmp_path / "gwas"
+    path.write_text("ID CHR POS EA OA BETA SE N\nr 1 11 A G 1 2 50\nr 1 22 C A -1 4 50\n")
+    ss = read_sumstats(path)
+    np.testing.assert_array_equal(ss.z, [.5, -.25])
+    ref = ss.as_variants()
+    np.testing.assert_array_equal(ref.a1, ss.ea)
+    np.testing.assert_array_equal(ref.a2, ss.oa)
+    score = tmp_path / "score"
+    score.write_text("rsID\tchr_name\tchr_position\teffect_allele\teffect_weight\n"
+                     "r\t1\t22\tA\t0.2\n")
+    matched = harmonize_weights(read_scoring_file(score), ref)
+    assert matched.var_index.tolist() == [1]
+    assert matched.weight.tolist() == [-.2]
+
+
+def test_cli_column_and_no_qc(tmp_path):
+    path, out = tmp_path / "gwas", tmp_path / "clean"
+    path.write_text("ID EA OA B SE N INFO\nr A G 1 2 50 0.01\n")
+    with pytest.raises(SystemExit, match="FIELD=COLUMN"):
+        main(["inspect", str(path), "--column", "B"])
+    assert main(["clean", str(path), "--column", "beta=B", "--no-qc", "-o", str(out)]) == 0
+    assert read_sumstats(out).id.tolist() == ["r"]
+    assert json.loads((tmp_path / "clean.log.json").read_text())["qc"] == {"skipped": True}

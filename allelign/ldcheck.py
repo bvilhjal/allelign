@@ -65,6 +65,9 @@ DEFAULT_LOO_EIGENVALUE_FLOOR = 0.01
 DEFAULT_PRIVATE_Z_RATIO = 2.0
 DEFAULT_DROP_FRACTION_WARN = 0.05
 DEFAULT_UNTESTED_FRACTION_WARN = 0.05
+# Diagnostic only. Neither limit enters the screen's decisions.
+_STRONG_Z_WARN = 30.0
+_SMALL_PANEL_WARN = 1000
 
 _WORK_DTYPE = np.float32
 _Q8 = 127.0
@@ -146,6 +149,55 @@ def _screen_eigh(a):
     if a.dtype == _WORK_DTYPE and _HAVE_SCIPY:
         return _scipy_eigh(a, check_finite=False, driver="evd")
     return np.linalg.eigh(a)
+
+
+@functools.lru_cache(maxsize=1)
+def _pooled_eigh():
+    """Release the GIL only where NumPy's ssyevd matches SciPy's evd.
+
+    NumPy and SciPy wheels may use different LAPACKs. Keep the serial
+    solver on an unknown build, a changed private API or a failed solve.
+    """
+    if not _HAVE_SCIPY:
+        return _screen_eigh
+
+    def solve(a):
+        w = np.full(a.shape[0], np.nan, dtype=_WORK_DTYPE)
+        v = np.empty(a.shape, dtype=_WORK_DTYPE, order="F")  # SciPy's strides
+        with np.errstate(invalid="raise"):
+            eigh_lo(a, signature="f->ff", out=(w, v))
+        if not np.isfinite(w).all():
+            raise FloatingPointError("invalid eigenvalues")
+        return w, v
+
+    try:
+        import scipy
+        from numpy.linalg._umath_linalg import eigh_lo
+
+        def lapack(module):
+            info = module.show_config(mode="dicts")["Build Dependencies"]["lapack"]
+            return info["name"], info["version"], info["lib directory"]
+
+        if lapack(np) != lapack(scipy):
+            return _screen_eigh
+        # Cross the divide-and-conquer switch. Asymmetric input checks that
+        # both solvers use the lower triangle.
+        for n in (48, 512):
+            a = np.random.default_rng(n).standard_normal((n, n)).astype(_WORK_DTYPE)
+            if any(x.tobytes() != y.tobytes()
+                   for x, y in zip(solve(a), _screen_eigh(a))):
+                return _screen_eigh
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError,
+            FloatingPointError, np.linalg.LinAlgError):
+        return _screen_eigh
+
+    def checked(a):
+        try:
+            return solve(a)
+        except (FloatingPointError, np.linalg.LinAlgError):
+            return _screen_eigh(a)
+
+    return checked
 
 
 def _split_half_factor(ld, predictors, targets, eigenvalue_floor,
@@ -344,7 +396,7 @@ class _SplitHalfWindows:
             self._charged -= self._entries.pop(key)[1]
 
 
-def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh):
+def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=None):
     """Screen one block through every round; return its own masks.
 
     A block's schedule depends only on that block, its z-scores and its own
@@ -352,6 +404,10 @@ def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh):
     whose survivors coincide share each window's LD and factors.
     """
     block, idx, source_rows, round_seeds = task
+    if bed is not None:
+        # Only the small row index crosses the worker boundary. Decode, build
+        # and release this block's LD in the same worker.
+        block, varies, no_calls = _genotype_ld(bed.read(block), _WORK_DTYPE)
     n_traits = z.shape[0]
     keep = np.ones((n_traits, idx.size), dtype=bool)
     tested = np.zeros((n_traits, idx.size), dtype=bool)
@@ -398,7 +454,10 @@ def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh):
                 local for members in _split_half_groups(keep).values()
                 for local in _split_half_tiles(
                     np.where(keep[members[0]])[0], window)])
-    return keep, dropped, tested
+    if bed is not None:
+        tested &= varies
+        return keep, dropped, tested, int((~varies).sum()), no_calls
+    return keep, dropped, tested, 0, 0
 
 
 def _validate_blocks(blocks, m, *, contiguous=False):
@@ -440,7 +499,8 @@ def _progress_event(progress, step, done, total):
 
 
 def _report_screen(keep, tested, per_round, total, *, label, verbose,
-                   stats_out, warning_stacklevel):
+                   stats_out, warning_stacklevel, signal, n_samples,
+                   n_too_small, n_no_variation, n_all_missing):
     """One trait's counts, drop/untested warnings and verbose printout."""
     n_tested = int(tested.sum())
     n_untested = int((~tested).sum())
@@ -448,22 +508,42 @@ def _report_screen(keep, tested, per_round, total, *, label, verbose,
     if stats_out is not None:
         stats_out.update(n_tested=n_tested, n_untested=n_untested,
                          n_dropped=n_dropped)
+    if signal["n_dropped_strong"] or (signal["n_strong_blocks"]
+                                      and n_samples is not None
+                                      and n_samples < _SMALL_PANEL_WARN):
+        panel = "" if n_samples is None else f" with {n_samples:,} reference samples"
+        blocks = signal["n_strong_blocks"]
+        warnings.warn(
+            f"{label}LD-consistency screen found strong signals "
+            f"(|z| > {_STRONG_Z_WARN:g}) in {blocks:,} "
+            f"block{'s' if blocks != 1 else ''}{panel}. "
+            f"It dropped {signal['n_dropped_strong']:,} variants "
+            "there. Regularisation can flag genuine associations even with "
+            "matched LD. Small or mismatched panels add uncertainty. Inspect "
+            "these calls before excluding variants.",
+            RuntimeWarning, stacklevel=warning_stacklevel)
     if n_tested and (n_dropped / n_tested) > DEFAULT_DROP_FRACTION_WARN:
+        reason = ("With LD from reference genotypes, a small reference panel "
+                  "is the usual cause: sampling noise in R flags variants that "
+                  "are consistent with the true LD." if n_samples is not None else
+                  "At the default chi2 threshold the expected null rate is near "
+                  "zero; rates of several percent usually mean the LD reference "
+                  "is thresholded or indefinite (the eigenvalue floor and the "
+                  "leverage then disagree). Inspect the reference before "
+                  "treating the mask as QC.")
         warnings.warn(
             f"{label}{LD_SCREEN_HIGH_DROP} {n_dropped:,} of "
-            f"{n_tested:,} tested variants ({n_dropped / n_tested:.0%}). At "
-            "the default chi2 threshold the expected null rate is near zero; "
-            "rates of several percent usually mean the LD reference is "
-            "thresholded or indefinite (the eigenvalue floor and the leverage "
-            "then disagree). Inspect the reference before treating the mask "
-            "as QC.", RuntimeWarning, stacklevel=warning_stacklevel)
-    if n_untested and (n_tested == 0
+            f"{n_tested:,} tested variants ({n_dropped / n_tested:.0%}). "
+            f"{reason}", RuntimeWarning, stacklevel=warning_stacklevel)
+    if n_untested and (n_all_missing or n_tested == 0
                        or n_untested / total >= DEFAULT_UNTESTED_FRACTION_WARN):
+        detail = (f" {n_no_variation:,} had no dosage variation in the selected "
+                  f"samples (including {n_all_missing:,} all-missing). These "
+                  "counts can overlap." if n_no_variation else "")
         warnings.warn(
             f"{label}LD-consistency screen tested {n_tested:,} of {total:,} "
-            f"variants ({n_untested:,} {LD_SCREEN_UNTESTED} of size "
-            f"{MIN_WINDOW} and were kept unevaluated). A sparse panel can be "
-            "largely unscreened while still recording that a screen ran.",
+            f"variants. {n_too_small:,} {LD_SCREEN_UNTESTED} of size "
+            f"{MIN_WINDOW}.{detail} Kept {n_untested:,} unevaluated.",
             RuntimeWarning, stacklevel=warning_stacklevel)
     if verbose:
         remaining = total
@@ -476,12 +556,13 @@ def _report_screen(keep, tested, per_round, total, *, label, verbose,
         print(f"  {label}LD screen tested {n_tested:,} of {total:,} "
               f"variants{extra}", flush=True)
     return {"n_tested": n_tested, "n_untested": n_untested,
-            "n_dropped": n_dropped, "per_round": [int(c) for c in per_round]}
+            "n_dropped": n_dropped, "per_round": [int(c) for c in per_round],
+            **signal}
 
 
 def _run_screen(specs, z, total, *, rounds, window, threshold,
                 eigenvalue_floor, seed, ncores, verbose, progress,
-                progress_label, stats_out, eigh, warning_stacklevel):
+                progress_label, stats_out, eigh, warning_stacklevel, bed=None):
     """Validate controls and screen ``(block, idx, source_rows)`` specs."""
     validate_boolean(verbose=verbose)
     if progress is not None and not callable(progress):
@@ -498,7 +579,9 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
     if eigenvalue_floor >= 1:
         raise ValueError("eigenvalue_floor must be < 1")
     ncores = integer_at_least("ncores", ncores, 1)
-    eigh = _screen_eigh if eigh is None else eigh
+    pooled = ncores > 1 and len(specs) > 1
+    if eigh is None:
+        eigh = _pooled_eigh() if pooled else _screen_eigh
 
     single = np.ndim(z) == 1
     if stats_out is not None and not single:
@@ -506,14 +589,19 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
             "stats_out records one trait; use return_stats=True for several "
             "z columns")
     zt = np.ascontiguousarray(
-        np.asarray(z, dtype=_WORK_DTYPE).reshape(total, -1).T)
+        np.asarray(z, dtype=_WORK_DTYPE).reshape(total, 1 if single else -1).T)
     # One independent stream per (block, round), derived in a fixed order.
-    root = np.random.SeedSequence(seed)
-    tasks = [(*spec, child.spawn(rounds))
-             for spec, child in zip(specs, root.spawn(len(specs)))]
+    if bed is None:
+        roots = np.random.SeedSequence(seed).spawn(len(specs))
+    else:
+        # Preserve the streams of the original one-screen-per-BED-block loop.
+        from .genotypes import _block_seed
+        roots = (np.random.SeedSequence(_block_seed(seed, b)).spawn(1)[0]
+                 for b in range(len(specs)))
+    tasks = [(*spec, child.spawn(rounds)) for spec, child in zip(specs, roots)]
     settle = functools.partial(_settle_block, z=zt, window=window,
                                threshold=threshold,
-                               eigenvalue_floor=eigenvalue_floor, eigh=eigh)
+                               eigenvalue_floor=eigenvalue_floor, eigh=eigh, bed=bed)
 
     def _settled(source):
         out = []
@@ -522,7 +610,7 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
             _progress_event(progress, progress_label, done, len(tasks))
         return out
 
-    if ncores > 1 and len(tasks) > 1:
+    if pooled:
         # Blocks are independent; the caller is responsible for a BLAS that
         # tolerates concurrent LAPACK calls (pin it to one thread).
         from concurrent.futures import ThreadPoolExecutor
@@ -535,17 +623,40 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
     keep = np.ones((n_traits, total), dtype=bool)
     tested = np.zeros((n_traits, total), dtype=bool)
     per_round = np.zeros((n_traits, rounds), dtype=np.int64)
-    for (block_keep, dropped, block_tested), spec in zip(results, specs):
+    n_no_variation = n_all_missing = n_too_small = 0
+    max_abs_z = 0.
+    n_strong = np.zeros(n_traits, dtype=np.int64)
+    dropped_strong = np.zeros_like(n_strong)
+    for (block_keep, dropped, block_tested, invariant, missing), spec in zip(results, specs):
         idx = spec[1]
         keep[:, idx] = block_keep
         tested[:, idx] = block_tested
         per_round += dropped
+        n_no_variation += invariant
+        n_all_missing += missing
+        peak = np.max(np.abs(z[idx]), axis=0)
+        if bed is not None:
+            max_abs_z = max(max_abs_z, float(peak))
+        if idx.size < MIN_WINDOW:
+            n_too_small += idx.size
+        else:
+            strong = peak > _STRONG_Z_WARN
+            n_strong += strong
+            dropped_strong += strong * dropped.sum(axis=1)
     stats = []
     for trait in range(n_traits):
         stats.append(_report_screen(
             keep[trait], tested[trait], per_round[trait], total,
             label="" if single else f"z column {trait}: ", verbose=verbose,
-            stats_out=stats_out, warning_stacklevel=warning_stacklevel + 1))
+            stats_out=stats_out, warning_stacklevel=warning_stacklevel + 1,
+            signal=dict(n_strong_blocks=int(n_strong[trait]),
+                        n_dropped_strong=int(dropped_strong[trait])),
+            n_samples=None if bed is None else bed.n_samples,
+            n_too_small=n_too_small, n_no_variation=n_no_variation,
+            n_all_missing=n_all_missing))
+    if bed is not None:
+        stats[0].update(n_blocks=len(specs), n_no_variation=n_no_variation,
+                        n_all_missing=n_all_missing, max_abs_z=max_abs_z)
     return (keep[0] if single else keep.T), (stats[0] if single else stats)
 
 
@@ -596,7 +707,9 @@ def ld_consistency_screen(blocks, z, *, rounds=DEFAULT_ROUNDS,
     return_stats : bool
         Also return per-trait counts: ``n_tested``, ``n_untested`` (variants
         in a block smaller than :data:`MIN_WINDOW`, kept unevaluated),
-        ``n_dropped`` and ``per_round``.
+        ``n_dropped`` and ``per_round``. ``n_strong_blocks`` counts screened
+        blocks with any |z| > 30, and ``n_dropped_strong`` counts drops in
+        those blocks. Such drops warrant inspection even under matched LD.
     stats_out : dict, optional
         Filled in place with one trait's ``n_tested``, ``n_untested`` and
         ``n_dropped``. Several columns of ``z`` raise; use ``return_stats``
@@ -742,6 +855,42 @@ def chromosome_blocks(chrom, *, max_size=2000):
     return sizes
 
 
+def _genotype_ld(genotypes, dtype):
+    """One block, the called-variation mask and the number with no calls."""
+    # Own one float64 work array even when the caller supplied a float64 view.
+    X = np.array(genotypes, dtype=np.float64, copy=True)
+    called = X >= 0
+    if genotypes.dtype.kind not in "iub":
+        np.isfinite(X, out=called, where=called)
+    count = called.sum(axis=0)
+    # Detect constant fractional dosages before centring can introduce a
+    # rounding residue. An empty column also has no variation.
+    varies = (np.min(X, axis=0, where=called, initial=np.inf)
+              < np.max(X, axis=0, where=called, initial=-np.inf))
+    missing = np.logical_not(called, out=called)
+    np.copyto(X, 0., where=missing)
+    mean = X.sum(axis=0)
+    np.divide(mean, count, out=mean, where=count > 0)
+    X -= mean
+    np.copyto(X, 0., where=missing)
+    del missing, called
+    # Bound square scratch without changing the order of the column sums.
+    parts = np.array_split(X, max(1, (X.shape[1] + 63) // 64), axis=1)
+    sd = np.sqrt(np.concatenate([(part * part).mean(axis=0) for part in parts]))
+    scale = varies & (sd > 0)
+    X[:, ~scale] = 0.
+    np.divide(X, sd, out=X, where=scale)
+    R = X.T @ X
+    R /= X.shape[0]
+    del parts, X
+    np.fill_diagonal(R, 1.)
+    if dtype == np.int8:
+        R *= _Q8
+        np.rint(R, out=R)
+        np.clip(R, -_Q8, _Q8, out=R)
+    return R.astype(dtype, copy=False), varies, int((count == 0).sum())
+
+
 def ld_blocks_from_genotypes(genotypes, sizes, *, dtype=np.float32):
     """Correlation blocks from a reference genotype matrix.
 
@@ -764,24 +913,7 @@ def ld_blocks_from_genotypes(genotypes, sizes, *, dtype=np.float32):
         raise ValueError("sizes must sum to the number of variants")
     out, start = [], 0
     for s in sizes:
-        X = np.asarray(G[:, start:start + s], dtype=np.float64)
-        missing = ~np.isfinite(X) | (X < 0)
-        X = np.where(missing, np.nan, X)
-        mean = np.nanmean(X, axis=0)
-        mean = np.where(np.isfinite(mean), mean, 0.0)
-        X = np.where(missing, mean, X) - mean
-        # Constant fractional dosages can leave a centering residue. Detect
-        # their exact called range before that residue is normalized into LD.
-        varies = (np.min(X, axis=0, where=~missing, initial=np.inf)
-                  < np.max(X, axis=0, where=~missing, initial=-np.inf))
-        X[:, ~varies] = 0.0
-        sd = np.sqrt((X * X).mean(axis=0))
-        X = np.divide(X, sd, out=np.zeros_like(X), where=sd > 0)
-        R = (X.T @ X) / X.shape[0]
-        R[np.diag_indices(s)] = 1.0
-        if dtype == np.int8:
-            R = np.clip(np.rint(R * _Q8), -_Q8, _Q8)
-        out.append((R.astype(dtype),
-                    np.arange(start, start + s, dtype=np.int64)))
+        R, _, _ = _genotype_ld(G[:, start:start + s], dtype)
+        out.append((R, np.arange(start, start + s, dtype=np.int64)))
         start += s
     return out

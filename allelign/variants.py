@@ -15,7 +15,7 @@ import warnings
 
 import numpy as np
 
-from ._common import open_text
+from ._common import _parse_position, open_text
 
 __all__ = ["Variants", "read_bim", "read_pvar", "read_variants"]
 
@@ -67,6 +67,14 @@ class Variants:
             cm=None if self.cm is None else self.cm[idx])
 
 
+def _reference_position(token, path, line_no):
+    pos = _parse_position(token)
+    if not pos:
+        raise ValueError(f"{path}: line {line_no} has invalid position {token!r}, "
+                         "expected a positive int64 integer")
+    return pos
+
+
 def read_bim(path):
     """Read a PLINK 1 ``.bim`` file; ``a1`` is column 5, PLINK's counted allele."""
     chrom, ids, cm, pos, a1, a2 = [], [], [], [], [], []
@@ -82,7 +90,7 @@ def read_bim(path):
             chrom.append(pool.setdefault(f[0], f[0]))
             ids.append(f[1])
             cm.append(float(f[2]))
-            pos.append(int(float(f[3])))
+            pos.append(_reference_position(f[3], path, line_no))
             x, y = f[4].upper(), f[5].upper()
             a1.append(pool.setdefault(x, x))
             a2.append(pool.setdefault(y, y))
@@ -139,7 +147,7 @@ def read_pvar(path):
                 continue
             chrom.append(pool.setdefault(c, c))
             ids.append(vid)
-            pos.append(int(float(p)))
+            pos.append(_reference_position(p, path, line_no))
             alt, ref = alt.upper(), ref.upper()
             a1.append(pool.setdefault(alt, alt))
             a2.append(pool.setdefault(ref, ref))

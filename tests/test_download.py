@@ -200,7 +200,7 @@ def test_resolve_pgs_without_harmonised_uses_submitted():
 
 
 def test_download_verbatim_writes_sidecar(tmp_path):
-    body = b"#chrom\tpos\n1\t100\n1\t200\n"
+    body = gzip.compress(b"#chrom\tpos\n1\t100\n1\t200\n")
     opener = FakeOpener({GBMI_URL: FakeResponse(
         body, headers={"Content-Length": len(body)})})
     out = tmp_path / "gbmi.tsv.gz"
@@ -319,7 +319,7 @@ def test_read_keep_ids_from_list_and_bim(tmp_path):
 
 
 def test_cli_download_and_dry_run(tmp_path, monkeypatch, capsys):
-    body = b"rsid\tchr\tpos\nrs1\t1\t100\n"
+    body = gzip.compress(b"rsid\tchr\tpos\nrs1\t1\t100\n")
     opener = FakeOpener({GBMI_URL: FakeResponse(
         body, headers={"Content-Length": len(body)})})
     monkeypatch.setattr(dl, "_open", opener)
@@ -531,3 +531,52 @@ def test_fetch_ref_repairs_a_short_legacy_cache_entry(tmp_path):
         {"n_bytes_written": 10, "remote_bytes": len(SUMSTATS_BODY)}))
     assert dl.fetch_ref("GCST006630", cache=tmp_path, opener=submitted_routes()) == path
     assert path.read_bytes() == SUMSTATS_BODY
+
+
+@pytest.mark.parametrize("body", [b"<html>Error</html>", b"", SUMSTATS_BODY[:-2]],
+                         ids=["html", "empty", "truncated"])
+def test_bad_gzip_never_published(tmp_path, body):
+    path = tmp_path / "existing.gz"
+    path.write_bytes(SUMSTATS_BODY)
+    with pytest.raises(ValueError, match="download failed|gzip"):
+        dl.download_ref("GCST006630", path, opener=submitted_routes(body=body))
+    assert path.read_bytes() == SUMSTATS_BODY
+    assert not dl._sidecar(path).exists()
+    path.write_bytes(body)
+    dl._sidecar(path).write_text(json.dumps({"n_bytes_written": len(body)}))
+    assert not dl._cache_complete(path)
+
+
+def test_one_variant_id_per_line(tmp_path):
+    path = tmp_path / "ids.txt"
+    path.write_text("\ufeffrs1\nrs2 # keep\n")
+    assert dl.read_keep_ids(path) == {"rs1", "rs2"}
+    path.write_text("1 rs1\n")
+    with pytest.raises(ValueError, match="one ID"):
+        dl.read_keep_ids(path)
+
+
+def test_legacy_gzip_verification_is_reused_only_for_the_same_file(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.gz"
+    path.write_bytes(SUMSTATS_BODY)
+    dl._sidecar(path).write_text(json.dumps({"n_bytes_written": len(SUMSTATS_BODY)}))
+    calls = []
+    check = dl._check_gzip
+
+    def counted(file):
+        calls.append(file)
+        return check(file)
+
+    monkeypatch.setattr(dl, "_check_gzip", counted)
+    assert dl._cache_complete(path) and dl._cache_complete(path)
+    assert len(calls) == 1
+    bad = tmp_path / "replacement"
+    bad.write_bytes(b"x" * len(SUMSTATS_BODY))
+    bad.replace(path)
+    assert not dl._cache_complete(path)
+    assert len(calls) == 2
+
+
+def test_cache_requires_metadata(capsys):
+    assert main(["download", "GCST006630", "--no-meta"]) == 2
+    assert "--no-meta needs -o" in capsys.readouterr().err

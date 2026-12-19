@@ -42,6 +42,7 @@ injectable so the suite runs offline.
 from __future__ import annotations
 
 import gzip
+import zlib
 import hashlib
 import http.client
 import json
@@ -52,6 +53,7 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from . import __version__
@@ -480,6 +482,15 @@ class _CountedResponse:
             yield line
 
 
+def _check_gzip(path):
+    """Read through every member to verify its CRC and trailer before publication."""
+    with gzip.open(path, "rb") as stream:
+        if not stream.read(CHUNK):
+            raise gzip.BadGzipFile("empty gzip download")
+        while stream.read(CHUNK):
+            pass
+
+
 def _text_lines(response, url):
     """Iterate decoded lines of a plain or gzip remote file."""
     compressed = urllib.parse.urlsplit(url).path.lower().endswith((".gz", ".bgz"))
@@ -522,6 +533,7 @@ def _download_plan(plan, dest, *, keep_ids=None, meta=True, opener):
     label = plan["label"]
     filtering = keep_ids is not None or plan.get("row_filter") is not None
     counts = {}
+    compressed = urllib.parse.urlsplit(url).path.lower().endswith((".gz", ".bgz"))
     try:
         response = opener(url, timeout=STREAM_TIMEOUT)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
@@ -557,8 +569,12 @@ def _download_plan(plan, dest, *, keep_ids=None, meta=True, opener):
             if expected is not None and remote.n_bytes != expected:
                 raise ValueError(f"{label}: download length mismatch "
                                  f"(received {remote.n_bytes:,} of {expected:,} bytes)")
+            if compressed and not filtering:
+                out.flush()
+                _check_gzip(out.name)
+                counts["gzip_verified"] = True
     except (urllib.error.HTTPError, urllib.error.URLError, OSError,
-            EOFError, http.client.IncompleteRead) as exc:
+            EOFError, zlib.error, http.client.IncompleteRead) as exc:
         raise ValueError(f"{label}: download failed ({exc})") from exc
     record = {"allelign": __version__, "ref": plan["ref"],
               "provider": plan["provider"], "label": label, "url": url,
@@ -621,11 +637,18 @@ def _cached_file(directory, *, build=None):
     return None
 
 
+@lru_cache(maxsize=32)
+def _verify_legacy_gzip(path, identity):
+    """Read an unmarked file once per process until its identity changes."""
+    _check_gzip(path)
+
+
 def _cache_complete(path, *, build=None):
     try:
         with _sidecar(path).open(encoding="utf-8") as fh:
             record = json.load(fh)
-        size = path.stat().st_size
+        stat = path.stat()
+        size = stat.st_size
     except (OSError, ValueError):
         return False
     if not isinstance(record, dict) or record.get("n_bytes_written") != size:
@@ -636,7 +659,17 @@ def _cache_complete(path, *, build=None):
     received = record.get("n_remote_bytes_read")
     if received is None and "n_input" not in record:
         received = size  # Legacy sidecar for a verbatim download.
-    return not expected or received is None or received == expected
+    if expected and received is not None and received != expected:
+        return False
+    if path.suffix.lower() in (".gz", ".bgz") and not record.get("gzip_verified"):
+        # Older sidecars only checked byte counts. A complete HTML error
+        # response has the right size too.
+        try:
+            _verify_legacy_gzip(path, (stat.st_dev, stat.st_ino, size,
+                                       stat.st_mtime_ns, stat.st_ctime_ns))
+        except (OSError, EOFError, zlib.error):
+            return False
+    return True
 
 
 def fetch_ref(ref, *, build=None, cache=None, opener=None):
@@ -739,9 +772,11 @@ def read_keep_ids(path):
     if path.endswith((".bim", ".pvar")):
         return {str(i) for i in read_variants(path).id}
     out = set()
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
+    with open(path, encoding="utf-8-sig") as fh:
+        for number, line in enumerate(fh, 1):
             token = line.split("#", 1)[0].strip()
             if token:
+                if len(token.split()) != 1:
+                    raise ValueError(f"{path}: line {number}: expected one ID per line")
                 out.add(token)
     return out

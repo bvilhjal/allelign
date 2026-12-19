@@ -115,10 +115,15 @@ def cmd_align(args):
     ss = _read(args)
     status = _st.new_status(len(ss))
     keep, qc_log = _qc(args, ss, status)
-    rows = np.flatnonzero(keep)
-    sub = ss.subset(keep)
+    n_input = len(ss)
+    rows = (np.flatnonzero(keep) if args.status_out or args.ld_screen
+            or args.reanchor_on_identifier else None)
+    sub = ss if keep.all() else ss.subset(keep)
+    del keep
     log = {"allelign": __version__, "parse": ss.parse_log, "qc": qc_log,
            "build": build}
+    if not args.status_out:
+        del ss
     if lift_declared:
         sub, log["liftover"] = liftover(sub, *lift_declared)
     if args.reanchor_on_identifier:
@@ -167,7 +172,7 @@ def cmd_align(args):
     else:
         log["status_before_harmonize"] = _st.status_counts(status)
     _write_log(args.out, log)
-    print(f"allelign: aligned {len(aligned):,} of {len(ss):,} rows to "
+    print(f"allelign: aligned {len(aligned):,} of {n_input:,} rows to "
           f"{len(ref):,} reference variants -> {args.out}", file=sys.stderr)
     if not len(aligned):
         print("allelign: no variants survived alignment and screening", file=sys.stderr)
@@ -189,7 +194,8 @@ def _ld_screen(args, ref, h):
                          ".bed and .fam beside it)")
     samples = read_sample_list(args.ld_keep) if args.ld_keep else None
     bed = Bed(args.reference, variants=ref, samples=samples)
-    options = {"rounds": args.ld_rounds, "threshold": args.ld_threshold}
+    options = {"rounds": args.ld_rounds, "threshold": args.ld_threshold,
+               "ncores": args.ncores}
     keep, stats = ld_consistency_screen_genotypes(
         bed, h.var_index, h.beta / h.se, max_block=args.ld_block_size,
         seed=args.seed, return_stats=True, **options)
@@ -303,7 +309,7 @@ def build_parser():
                    help="exit 1 below this fraction of the reference after screening")
     p.add_argument("-o", "--out", required=True)
     p.add_argument("--keep-ambiguous", action="store_true",
-                   help="keep strand-ambiguous (A/T, C/G) variants")
+                   help="keep A/T and C/G pairs assuming the reference strand")
     p.add_argument("--reanchor-on-identifier", action="store_true",
                    help="take coordinates from the reference's rsIDs")
     p.add_argument("--no-liftover", action="store_true",
@@ -321,6 +327,7 @@ def build_parser():
     g.add_argument("--ld-keep", default=None, metavar="FILE",
                    help="reference samples to use for LD (FID IID or IID per "
                         "line), e.g. the one ancestry matching the GWAS")
+    g.add_argument("--ncores", type=int, default=1, help="parallel LD blocks (default 1)")
     g.add_argument("--ld-block-size", type=int, default=2000,
                    help="maximum variants per LD block (default 2000)")
     g.add_argument("--ld-rounds", type=int, default=_ld_default("DEFAULT_ROUNDS"))
@@ -332,7 +339,7 @@ def build_parser():
 
     p = sub.add_parser("pgs-export",
                        help="ldpred3 weights -> PGS Catalog scoring file")
-    p.add_argument("weights")
+    p.add_argument("weights", help="standardised weights with AF_REF and SD_REF")
     p.add_argument("-o", "--out", required=True)
     p.add_argument("--genome-build", required=True, choices=("GRCh37", "GRCh38"))
     p.add_argument("--pgs-id", default=None)
@@ -350,7 +357,7 @@ def build_parser():
     p.add_argument("ref")
     p.add_argument("-o", "--out", default=None,
                    help="output file (default: the download cache, "
-                        "~/.cache/allelign or $ALLELIGN_CACHE_DIR; the "
+                        "$ALLELIGN_CACHE_DIR, $XDG_CACHE_HOME/allelign or ~/.cache/allelign; the "
                         "cached path is printed)")
     p.add_argument("--build", choices=("GRCh37", "GRCh38"), default=None,
                    help="preferred harmonised build for a PGS score "
@@ -371,7 +378,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, EOFError) as error:
         print(f"allelign: error: {error}", file=sys.stderr)
         return 2
 

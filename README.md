@@ -23,7 +23,14 @@ pip install "allelign[fast] @ git+https://github.com/bvilhjal/allelign.git"
 pip install -e "../allelign[fast]"
 ```
 
+This guide describes version 0.3.4. Use the source checkout if the installed
+version is older. The [methods report](report/allelign_methods.pdf) explains
+the alignment rules, diagnostic limits and worked examples. Its
+[reproduction instructions](report/README.md) include the source data.
+
 ## Quick start
+
+Start with summary statistics and a reference on the same genome build.
 
 ```python
 import allelign as al
@@ -33,17 +40,38 @@ keep, qc_log = al.qc_sumstats(ss)                     # validity, duplicates, N,
 ref = al.read_bim("reference.bim").freeze()           # or read_pvar, or al.Variants(...)
 h = al.harmonize(ss.subset(keep), ref)                # beta now counts ref.a1
 print(al.coverage_message(al.reference_coverage(ss.subset(keep), ref, h)) or "coverage ok")
+```
 
-# Checks against the reference panel (af_ref: frequency of ref.a1).
-sd_keep, sd_log, _ = al.sd_consistency_mask(h.beta, h.se, h.n_eff, af_ref[h.var_index])
+For optional reference checks, use the `reference.bed`, `.bim` and `.fam` from
+the same PLINK fileset. Supply `eur_samples.txt` with one IID or one `FID IID`
+pair per line for the reference samples matching the GWAS ancestry. For a
+small example, compute the reference A1 frequencies from the nonmissing allele
+counts at matched variants. For a large panel, compute those frequencies in
+blocks or supply precomputed frequencies in the same variant and allele order.
 
-# LD consistency: z-scores their LD neighbours contradict. LD comes from the
-# reference's genotypes, one block at a time; or pass your own [(R, idx), ...]
-# blocks to al.ld_consistency_screen.
-bed = al.Bed("reference.bed", variants=ref, samples=eur_iids)
+```python
+import numpy as np
+from allelign.genotypes import read_sample_list
+
+samples = read_sample_list("eur_samples.txt")
+bed = al.Bed("reference.bed", variants=ref, samples=samples)
+counts = bed.read(h.var_index)
+called = counts >= 0
+n_called = called.sum(axis=0)
+af_aligned = np.divide(counts.sum(axis=0, where=called), 2 * n_called,
+                       out=np.full(len(h), np.nan), where=n_called > 0)
+sd_keep, sd_log, _ = al.sd_consistency_mask(h.beta, h.se, h.n_eff, af_aligned)
+
+# The LD screen reads the reference genotypes one block at a time.
 ld_keep = al.ld_consistency_screen_genotypes(bed, h.var_index, h.beta / h.se)
+```
 
-# PGS effect sizes
+The LD screen can flag valid associations in regions with strong signals,
+especially with a small reference panel. See the [limits in the guide](docs/guide.md#ld-consistency-screen).
+
+For PGS effect sizes, align the scoring file to the same reference:
+
+```python
 score = al.read_scoring_file("PGS000001_hmPOS_GRCh37.txt.gz")
 w = al.harmonize_weights(score, ref)                  # also aligns AF, reports matched weight mass
 ```
@@ -56,17 +84,23 @@ File QC, harmonisation, SD and frequency filters can stamp a per-row status arra
 allelign inspect gwas.tsv.gz
 allelign clean gwas.tsv.gz -o clean.tsv.gz --status-out status.tsv
 allelign align gwas.tsv.gz --reference ref.bim -o aligned.tsv.gz --sumstats-build GRCh38 --reference-build GRCh37   # lifted over
-allelign align GCST002216 --reference ref.bim -o aligned.tsv.gz   # GRCh38 against GRCh37: detected and lifted over
 allelign align gwas.tsv.gz --reference ref.bim -o aligned.tsv.gz --ld-screen --ld-keep eur_samples.txt --status-out status.tsv
 allelign pgs-export prs.weights.tsv -o PGS_my.txt --genome-build GRCh37
 allelign download GCST91000728 -o gwas.h.tsv.gz          # GWAS Catalog; other providers below
 allelign download GCST91000728 -o gwas.h.tsv.gz --keep-ids ref.bim
 allelign download PGS000337 -o score.txt.gz --dry-run
 allelign download GCST006630                             # into the cache; prints its path
-allelign align GCST006630 --reference ref.bim -o aligned.tsv.gz   # refs work anywhere a file does
+allelign align GCST006630 --reference ref.bim -o aligned.tsv.gz --sumstats-build GRCh37 --reference-build GRCh37
 ```
 
-Each command writes `<out>.log.json` with the parse, QC, harmonisation and coverage records; `download` writes a `<out>.meta.json` provenance sidecar (URL, SHA-256, filter counts) instead.
+`clean` and `align` write `<out>.log.json` with parse and QC records. `align`
+adds harmonisation and coverage records. `inspect` prints JSON to standard
+output. `pgs-export` takes weights with `AF_REF` and `SD_REF` and writes the
+scoring file. `download` writes `<out>.meta.json` by default with the URL,
+SHA-256 and filter counts. `download --dry-run` prints the plan.
+
+`align --ncores` defaults to 1. For `download --keep-ids`, provide a `.bim`,
+`.pvar`, or text file with one variant ID per line.
 
 ## What it covers
 
@@ -78,7 +112,7 @@ Each command writes `<out>.log.json` with the parse, QC, harmonisation and cover
   - Neale `chr:pos:ref:alt`;
   - FinnGen;
   - effective N from case and control counts.
-- **Downloading.** `allelign download` fetches a published study by reference (GWAS Catalog, PGS Catalog, FinnGen, COVID-HGI, GBMI, eQTL Catalogue), optionally restricted to the rows a reference can match, with a provenance sidecar. A GWAS Catalog study is harmonised when the Catalog publishes it so, else its one submitted file (marked `harmonised: false`). The same bare reference works anywhere a sumstats file does (`allelign align GCST006630 ...`, `read_sumstats("GCST006630")`): it is downloaded once into `~/.cache/allelign` (`$ALLELIGN_CACHE_DIR`) and reused offline.
+- **Downloading.** `allelign download` fetches a published study by reference (GWAS Catalog, PGS Catalog, FinnGen, COVID-HGI, GBMI, eQTL Catalogue), optionally restricted to the rows a reference can match, with a provenance sidecar. A GWAS Catalog study is harmonised when the Catalog publishes it so, else its one submitted file (marked `harmonised: false`). A bare accession also works as sumstats input (`allelign align GCST006630 ...`, `read_sumstats("GCST006630")`). It is cached for offline reuse in `$ALLELIGN_CACHE_DIR`, then `$XDG_CACHE_HOME/allelign`, then `~/.cache/allelign`, using the first configured location.
 - **Alignment.** ldpred3's harmoniser:
   - identifier matching with coordinate checks, so a build mix-up is unmatched rather than silently accepted;
   - strand flips;
@@ -119,5 +153,5 @@ Parts of the code and documentation were generated with AI assistance and review
 
 ## Status
 
-Version 0.3.3. MIT licence. If you use allelign, please cite it — see
+Version 0.3.4. MIT licence. If you use allelign, please cite it — see
 [CITATION.cff](CITATION.cff).
