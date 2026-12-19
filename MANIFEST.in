@@ -6,5 +6,8 @@ include AGENTS.md
 include .github/workflows/ci.yml
 include .github/workflows/pypi.yml
 recursive-include docs *.md *.ipynb *.png *.pdf *.py
+include report/README.md report/allelign_methods.md report/allelign_methods.tex report/allelign_methods.pdf
+include report/check_example.py report/make_figures.py report/evidence/example.json
+include report/figures/method_outline.pdf report/figures/method_outline.png
 recursive-include tests *.py
 global-exclude *.py[cod]
