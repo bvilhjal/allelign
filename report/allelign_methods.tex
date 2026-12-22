@@ -14,8 +14,8 @@
 \begin{document}
 \begin{center}
 {\LARGE\bfseries\color{navy} Allelign: reading, aligning and\\[3pt]checking genetic effects}\\[9pt]
-{\small Methods report, revision 3\quad |\quad 20 December 2026\\
-Allelign 0.3.4 (\texttt{d381d4b})}
+{\small Methods report, revision 4\quad |\quad 22 December 2026\\
+Allelign 0.3.5 (example run at \texttt{d381d4b})}
 \end{center}
 \vspace{3pt}
 
@@ -151,6 +151,8 @@ T_j=\frac{(z_j-\widehat z_j)^2}{1-R_{jP}R_{PP}^{+}R_{Pj}}.\tag{4}
 \]
 
 Here \texttt{+} denotes the eigenvalue-truncated inverse used in the implementation. All LD entries must use the same counted alleles as the z-scores. The denominator is floored at $10^{-6}$. A $\chi^2_1$ comparison is a working approximation when the conditional Gaussian model and supplied LD are adequate. The final mask also requires leave-one-out confirmation and the neighbour/private-effect safeguards described in Section 3.
+
+If sample sizes differ within a window, equal effects have unequal z-scores. The screen then puts $z_j\sqrt{\operatorname{median}(N)/N_j}$ in equation (4) and in the leave-one-out check. The noise of these values still differs between variants, so a valid variant whose N differs from that of close neighbours can be dropped.
 
 LD can be dense floating point, int8, low-rank, or supplied by a window provider. The integer representation is \texttt{round(127 r)} in int8, with 127 on the diagonal. Other integer dtypes are rejected. The PLINK BED route forms LD for one block per worker. A block still needs quadratic LD storage, and dense window eigensolves have cubic cost in window size. Reducing either size saves resources but can omit useful neighbours. The seed and block partition are part of the screen's configuration.
 

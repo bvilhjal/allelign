@@ -4,6 +4,21 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-22
+
+### Added
+
+- `n_eff=` in `ld_consistency_screen`, `ld_consistency_screen_selected` and
+  `ld_consistency_screen_genotypes`: per-variant sample sizes for the LD
+  screen. Pass them with the original z-scores.
+
+### Fixed
+
+- `align --ld-screen` allows for sample sizes that vary between variants. For
+  the same effect, a variant measured in more people has a larger z-score,
+  which the screen read as an LD error. Each window now compares z-scores at
+  its median N. A window with one sample size is screened as before.
+
 ## [0.3.4] - 2026-12-20
 
 ### Fixed

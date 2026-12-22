@@ -19,7 +19,8 @@ LDPRED3_PRIVATE_IMPORTS = {
         "_CACHE_ATTR", "_INDEX_CACHE_LOCK", "_ReferenceLoci", "_factorize",
         "_query_locus", "_reference_coverage", "_rows", "_variant_indices"],
     "allelign.ldcheck": [
-        "_SPLIT_HALF_CACHE_BYTES", "_SplitHalfWindows", "_precision_apply",
+        "_SPLIT_HALF_CACHE_BYTES", "_SplitHalfWindows", "_at_median_n",
+        "_check_n_eff", "_precision_apply",
         "_split_half_apply", "_split_half_groups", "_split_half_tiles",
         "_window_has_neighbor", "_window_ld"],
     "allelign.qc": ["_autosome_mask"],

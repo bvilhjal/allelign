@@ -174,6 +174,35 @@ def test_cli_align_ld_screen_marks_the_flipped_variant(tmp_path, capsys):
     assert "LD screen dropped" in capsys.readouterr().err
 
 
+def test_cli_ld_screen_allows_for_unequal_sample_sizes(tmp_path):
+    # A causal variant measured in a larger sample is no LD error. One row
+    # has no N.
+    G = _ld_genotypes(n=2000, m=200, seed=2)
+    m = G.shape[1]
+    prefix = _fileset(tmp_path, G)
+    R = np.corrcoef(G.T.astype(float))
+    n = np.full(m, 50_000.0)
+    n[80] = 200_000.0
+    rng = np.random.default_rng(9)
+    noise = np.linalg.cholesky(R + 1e-6 * np.eye(m)) @ rng.standard_normal((m, 4))
+    beta = 0.1 * R[:, 80] + noise[:, 0] / np.sqrt(50_000.0)
+    beta[80] = 0.1 + noise[80].mean() / np.sqrt(50_000.0)
+    gwas = tmp_path / "gwas.tsv"
+    gwas.write_text("SNP\tCHR\tBP\tA1\tA2\tBETA\tSE\tN\n" + "".join(
+        f"rs{j}\t1\t{(j + 1) * 100}\tA\tG\t{beta[j]:.8g}\t{n[j] ** -0.5:.8g}"
+        f"\t{'NA' if j == 5 else int(n[j])}\n" for j in range(m)))
+    out = tmp_path / "aligned.tsv"
+    bed = Bed(prefix)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        raw = ld_consistency_screen_genotypes(bed, np.arange(m), beta * np.sqrt(n))
+        assert main(["align", str(gwas), "--reference", f"{prefix}.bim", "-o",
+                     str(out), "--no-qc", "--ld-screen"]) == 0
+    assert not raw[80]
+    kept = {line.split("\t")[0] for line in out.read_text().splitlines()[1:]}
+    assert "rs80" in kept and len(kept) >= m - 1
+
+
 def test_cli_ld_screen_needs_a_bed_reference(tmp_path, capsys):
     pvar = tmp_path / "ref.pvar"
     pvar.write_text("#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs0\tG\tA\n")

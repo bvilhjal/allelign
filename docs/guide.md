@@ -340,12 +340,19 @@ The screen takes LD as `[(R, idx), …]` blocks partitioning the variants. `R` c
 - low-rank (`U`, `residual_diag`, `scale`);
 - any object with a `window(rows)` method.
 
-`ld_blocks_from_genotypes` and `chromosome_blocks` build blocks from a genotype matrix in memory. For a PLINK reference, `ld_consistency_screen_genotypes(Bed(...), var_index, z)` reads one block of genotypes per worker, forms its LD, screens it and releases it. `Bed(..., samples=...)` restricts LD to one ancestry of a mixed panel. A two-column keep file is read as `FID IID` pairs, as PLINK reads it; a bare IID that occurs in several families is refused. Each block's random splits come from a stream fixed by `(seed, block number)`. The CLI exposes this as `allelign align --ld-screen [--ld-keep FILE]`; dropped rows get the `dentist_outlier` status.
+`ld_blocks_from_genotypes` and `chromosome_blocks` build blocks from a genotype matrix in memory. For a PLINK reference, `ld_consistency_screen_genotypes(Bed(...), var_index, z, n_eff=n)` reads one block of genotypes per worker, forms its LD, screens it and releases it. `Bed(..., samples=...)` restricts LD to one ancestry of a mixed panel. A two-column keep file is read as `FID IID` pairs, as PLINK reads it; a bare IID that occurs in several families is refused. Each block's random splits come from a stream fixed by `(seed, block number)`. The CLI exposes this as `allelign align --ld-screen [--ld-keep FILE]`; dropped rows get the `dentist_outlier` status.
 
 `align --ncores` defaults to 1. For parallel screening, use a reentrant BLAS
 pinned to one thread and budget memory for one LD block per worker.
 
 **How it works.** Each window is split at random into halves. Each half predicts the other through the LD (DENTIST's statistic, Chen et al. 2021). A flag is confirmed by the full-window leave-one-out statistic. The variant is dropped only if it has an LD neighbour and is not a private effect consistent with `R`.
+
+**Unequal sample sizes.** For the same effect, a variant measured in more people
+has a larger z-score. Pass the original z-scores and `n_eff=`, as
+`align --ld-screen` does. Each window then compares z-scores rescaled to its
+median N, so a strong association measured in a larger sample no longer looks
+like an error. Their noise still differs, and some valid variants whose N
+differs from that of close neighbours are dropped. A missing N takes the median.
 
 **Limits.** This is an adaptation of the DENTIST statistic, rather than the
 complete published procedure; its calibration does not automatically transfer.

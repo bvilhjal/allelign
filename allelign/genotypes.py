@@ -212,7 +212,7 @@ def _block_seed(seed, block):
     return int(np.random.SeedSequence([seed, block]).generate_state(1)[0])
 
 
-def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
+def ld_consistency_screen_genotypes(bed, var_index, z, *, n_eff=None, max_block=2000,
                                     seed=0, ncores=1, progress=None, return_stats=False,
                                     rounds=DEFAULT_ROUNDS, window=DEFAULT_WINDOW,
                                     threshold=DEFAULT_THRESHOLD,
@@ -223,7 +223,8 @@ def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
 
     ``z[i]`` is the z-score of ``bed`` row ``var_index[i]`` (each row at most
     once), on the ``.bim``'s A1 -- what :func:`allelign.harmonize` returns as
-    ``var_index`` and ``beta / se``. Each chromosome, in ``.bim`` order, is
+    ``var_index`` and ``beta / se``. Pass its ``n_eff`` too where sample sizes
+    vary (see :func:`allelign.ld_consistency_screen`). Each chromosome, in ``.bim`` order, is
     cut into near-equal blocks of at most ``max_block`` variants; every block's
     correlation matrix is formed from the genotypes, screened with
     :func:`allelign.ld_consistency_screen` and released. With ``ncores > 1``
@@ -273,6 +274,6 @@ def ld_consistency_screen_genotypes(bed, var_index, z, *, max_block=2000,
         specs, z, z.size, rounds=rounds, window=window, threshold=threshold,
         eigenvalue_floor=eigenvalue_floor, seed=seed, ncores=ncores,
         verbose=verbose, progress=progress, progress_label=progress_label,
-        stats_out=stats_out, eigh=_eigh, bed=bed,
+        stats_out=stats_out, eigh=_eigh, bed=bed, n_eff=n_eff,
         warning_stacklevel=_warning_stacklevel + 1)
     return (keep, stats) if return_stats else keep

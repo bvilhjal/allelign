@@ -23,7 +23,7 @@ pip install "allelign[fast] @ git+https://github.com/bvilhjal/allelign.git"
 pip install -e "../allelign[fast]"
 ```
 
-This guide describes version 0.3.4. Use the source checkout if the installed
+This guide describes version 0.3.5. Use the source checkout if the installed
 version is older. The [methods report](report/allelign_methods.pdf) explains
 the alignment rules, diagnostic limits and worked examples. Its
 [reproduction instructions](report/README.md) include the source data.
@@ -63,7 +63,8 @@ af_aligned = np.divide(counts.sum(axis=0, where=called), 2 * n_called,
 sd_keep, sd_log, _ = al.sd_consistency_mask(h.beta, h.se, h.n_eff, af_aligned)
 
 # The LD screen reads the reference genotypes one block at a time.
-ld_keep = al.ld_consistency_screen_genotypes(bed, h.var_index, h.beta / h.se)
+ld_keep = al.ld_consistency_screen_genotypes(
+    bed, h.var_index, h.beta / h.se, n_eff=h.n_eff)
 ```
 
 The LD screen can flag valid associations in regions with strong signals,
@@ -153,5 +154,5 @@ Parts of the code and documentation were generated with AI assistance and review
 
 ## Status
 
-Version 0.3.4. MIT licence. If you use allelign, please cite it — see
+Version 0.3.5. MIT licence. If you use allelign, please cite it — see
 [CITATION.cff](CITATION.cff).

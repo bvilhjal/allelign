@@ -200,6 +200,16 @@ def _pooled_eigh():
     return checked
 
 
+def _at_median_n(z, n):
+    """``z`` at the median of ``n``: equal effects then have equal means.
+
+    With one sample size, ``z`` is returned as it is.
+    """
+    if n.min() == n.max():
+        return z
+    return z * np.sqrt(np.median(n) / n).astype(z.dtype)
+
+
 def _split_half_factor(ld, predictors, targets, eigenvalue_floor,
                        eigh=_screen_eigh):
     """The z-free part of the split-half statistic, or ``None`` if no rank."""
@@ -396,7 +406,8 @@ class _SplitHalfWindows:
             self._charged -= self._entries.pop(key)[1]
 
 
-def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=None):
+def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=None,
+                  n_eff=None):
     """Screen one block through every round; return its own masks.
 
     A block's schedule depends only on that block, its z-scores and its own
@@ -435,6 +446,8 @@ def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=Non
                 for trait in members:
                     tested[trait, local] = True
                     zw = zb[trait, local]
+                    if n_eff is not None:
+                        zw = _at_median_n(zw, n_eff[trait, idx[local]])
                     flagged = []
                     for targets, predictors, factor in splits:
                         stat = _split_half_apply(factor, zw, predictors,
@@ -562,7 +575,8 @@ def _report_screen(keep, tested, per_round, total, *, label, verbose,
 
 def _run_screen(specs, z, total, *, rounds, window, threshold,
                 eigenvalue_floor, seed, ncores, verbose, progress,
-                progress_label, stats_out, eigh, warning_stacklevel, bed=None):
+                progress_label, stats_out, eigh, warning_stacklevel, bed=None,
+                n_eff=None):
     """Validate controls and screen ``(block, idx, source_rows)`` specs."""
     validate_boolean(verbose=verbose)
     if progress is not None and not callable(progress):
@@ -590,6 +604,9 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
             "z columns")
     zt = np.ascontiguousarray(
         np.asarray(z, dtype=_WORK_DTYPE).reshape(total, 1 if single else -1).T)
+    n_eff = _check_n_eff(n_eff, np.shape(z))
+    if n_eff is not None:
+        n_eff = np.broadcast_to(n_eff.reshape(total, -1).T, zt.shape)
     # One independent stream per (block, round), derived in a fixed order.
     if bed is None:
         roots = np.random.SeedSequence(seed).spawn(len(specs))
@@ -601,7 +618,8 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
     tasks = [(*spec, child.spawn(rounds)) for spec, child in zip(specs, roots)]
     settle = functools.partial(_settle_block, z=zt, window=window,
                                threshold=threshold,
-                               eigenvalue_floor=eigenvalue_floor, eigh=eigh, bed=bed)
+                               eigenvalue_floor=eigenvalue_floor, eigh=eigh, bed=bed,
+                               n_eff=n_eff)
 
     def _settled(source):
         out = []
@@ -672,7 +690,24 @@ def _check_z(z, total):
     return z
 
 
-def ld_consistency_screen(blocks, z, *, rounds=DEFAULT_ROUNDS,
+def _check_n_eff(n_eff, shape):
+    """Sample sizes matching z's ``shape``, or ``None`` where they are all equal.
+
+    A row without a positive finite N takes the median of its column.
+    """
+    if n_eff is None:
+        return None
+    n_eff = np.array(n_eff, dtype=np.float64)
+    if n_eff.shape not in (tuple(shape), tuple(shape[:1])):
+        raise ValueError(f"n_eff has shape {n_eff.shape}, but z has shape "
+                         f"{tuple(shape)}")
+    known = np.isfinite(n_eff) & (n_eff > 0)
+    for column, ok in zip(np.atleast_2d(n_eff.T), np.atleast_2d(known.T)):
+        column[~ok] = np.median(column[ok]) if ok.any() else 1.0
+    return n_eff if np.ptp(n_eff, axis=0).any() else None
+
+
+def ld_consistency_screen(blocks, z, *, n_eff=None, rounds=DEFAULT_ROUNDS,
                           window=DEFAULT_WINDOW, threshold=DEFAULT_THRESHOLD,
                           eigenvalue_floor=DEFAULT_SPLIT_HALF_EIGENVALUE_FLOOR,
                           seed=0, ncores=1, verbose=False, progress=None,
@@ -691,6 +726,12 @@ def ld_consistency_screen(blocks, z, *, rounds=DEFAULT_ROUNDS,
         ``beta / se`` in block index order. Each column is screened on its own
         schedule (bit-identical to screening it alone); several columns share
         the costly window work while their survivors coincide.
+    n_eff : array_like, shape (m,) or that of ``z``, optional
+        Per-variant sample sizes. Pass them with the original ``z`` whenever
+        they vary: at a larger N the same effect has a larger z, which would
+        otherwise read as an LD error. Each window compares z-scores rescaled
+        to its median N. A window with one N is screened as without
+        ``n_eff``. A missing N (not positive and finite) takes the median.
     rounds : int
         Passes with fresh random splits; outliers are removed as found, so a
         later pass can see a variant masked by a bad neighbour.
@@ -733,12 +774,12 @@ def ld_consistency_screen(blocks, z, *, rounds=DEFAULT_ROUNDS,
         rounds=rounds, window=window, threshold=threshold,
         eigenvalue_floor=eigenvalue_floor, seed=seed, ncores=ncores,
         verbose=verbose, progress=progress, progress_label=progress_label,
-        stats_out=stats_out, eigh=_eigh,
+        stats_out=stats_out, eigh=_eigh, n_eff=n_eff,
         warning_stacklevel=_warning_stacklevel + 1)
     return (keep, stats) if return_stats else keep
 
 
-def ld_consistency_screen_selected(blocks, selection, z, *,
+def ld_consistency_screen_selected(blocks, selection, z, *, n_eff=None,
                                    rounds=DEFAULT_ROUNDS,
                                    window=DEFAULT_WINDOW,
                                    threshold=DEFAULT_THRESHOLD,
@@ -751,8 +792,8 @@ def ld_consistency_screen_selected(blocks, selection, z, *,
     """Screen the variants ``selection`` of contiguous blocks, in place.
 
     ``blocks`` tile ``0..M-1`` contiguously (a whole LD cache); ``selection``
-    is a strictly increasing index vector into that space and ``z`` is
-    aligned to it. Only window-sized submatrices of each source block are
+    is a strictly increasing index vector into that space and ``z`` (and
+    ``n_eff``) are aligned to it. Only window-sized submatrices of each source block are
     formed, so the selected panel is never materialised. The result, seed
     streams and progress events equal subsetting the blocks first and then
     calling :func:`ld_consistency_screen`. ``stats_out``, when given, is
@@ -808,7 +849,7 @@ def ld_consistency_screen_selected(blocks, selection, z, *,
         threshold=threshold, eigenvalue_floor=eigenvalue_floor, seed=seed,
         ncores=ncores, verbose=verbose, progress=progress,
         progress_label=progress_label, stats_out=stats_out, eigh=_eigh,
-        warning_stacklevel=_warning_stacklevel + 1)
+        n_eff=n_eff, warning_stacklevel=_warning_stacklevel + 1)
     return (keep, stats) if return_stats else keep
 
 

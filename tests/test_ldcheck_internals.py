@@ -296,3 +296,72 @@ def test_precision_loo_keeps_a_genuinely_inconsistent_variant_flagged():
             matrix, DEFAULT_LOO_RIDGE, DEFAULT_LOO_EIGENVALUE_FLOOR,
             eigh=ldcheck._screen_eigh), z)
         assert stat[j] > DEFAULT_THRESHOLD, (tag, stat[j])
+
+
+# --- unequal sample sizes ---------------------------------------------------
+def _nested_null(L, n, rng):
+    """Null z whose noise covariance is R_ij min(N) / sqrt(N_i N_j)."""
+    levels = np.unique(n)
+    z = np.zeros(n.size)
+    for lower, upper in zip(np.r_[0.0, levels[:-1]], levels):
+        z += (np.sqrt(upper - lower) * (L @ rng.standard_normal(n.size))
+              * (n >= upper))
+    return z / np.sqrt(n)
+
+
+def _lead_at_a_larger_n(k=400, rho=0.95, seed=0):
+    """An effect at variant 200, which has twice the N of its neighbours."""
+    R = _ar1_corr(k, rho)
+    n = np.full(k, 1e5)
+    n[200] = 2e5
+    z = np.sqrt(n) * 0.045 * R[:, 200]
+    z += _nested_null(np.linalg.cholesky(R), n, np.random.default_rng(seed))
+    return [(R.astype(np.float32), np.arange(k))], R, n, z
+
+
+def test_one_sample_size_per_window_changes_nothing():
+    blocks, z = _ar1_blocks(flips=(30, 300), effects=((200, 20.0),))
+    expected = _screen(blocks, z)
+    assert not expected.all()
+    for n in (np.full(z.size, 5e4), np.repeat([2e4, 3e5], z.size // 2)):
+        np.testing.assert_array_equal(_screen(blocks, z, n_eff=n), expected)
+
+
+def test_a_lead_at_a_larger_n_is_kept_and_its_flipped_neighbour_dropped():
+    blocks, _, n, z = _lead_at_a_larger_n()
+    assert not _screen(blocks, z)[200]
+    for scale in (1.0, 7.0):
+        assert _screen(blocks, z, n_eff=scale * n)[200]
+    z[205] = -z[205]
+    keep = _screen(blocks, z, n_eff=n)
+    assert keep[200] and not keep[205]
+
+
+def test_n_eff_reaches_every_route_and_each_trait():
+    blocks, R, n, z = _lead_at_a_larger_n()
+    one = _screen(blocks, z, n_eff=n)
+    np.testing.assert_array_equal(
+        one, _screen(blocks, z * np.sqrt(np.median(n) / n)))
+    both = _screen(blocks, np.column_stack([z, z]),
+                   n_eff=np.column_stack([n, np.full(n.size, 1e5)]))
+    np.testing.assert_array_equal(both, np.column_stack([one, _screen(blocks, z)]))
+    np.testing.assert_array_equal(
+        _screen(blocks, np.column_stack([z, z]), n_eff=n), np.column_stack([one, one]))
+    rows = np.arange(0, n.size, 2)
+    half = [(R[np.ix_(rows, rows)].astype(np.float32), np.arange(rows.size))]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        np.testing.assert_array_equal(
+            ldcheck.ld_consistency_screen_selected(blocks, rows, z[rows], n_eff=n[rows]),
+            _screen(half, z[rows], n_eff=n[rows]))
+
+
+def test_a_missing_n_takes_the_median_and_a_wrong_shape_is_refused():
+    n = np.array([1e4, np.nan, 3e4, 2e4, 0.0, np.inf])
+    np.testing.assert_array_equal(ldcheck._check_n_eff(n, (6,)),
+                                  [1e4, 2e4, 3e4, 2e4, 2e4, 2e4])
+    assert ldcheck._check_n_eff(np.full(6, np.nan), (6,)) is None
+    assert np.isnan(n[1])
+    blocks, z = _ar1_blocks()
+    with pytest.raises(ValueError, match="n_eff has shape"):
+        _screen(blocks, z, n_eff=np.ones(3))

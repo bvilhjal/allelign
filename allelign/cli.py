@@ -197,7 +197,7 @@ def _ld_screen(args, ref, h):
     options = {"rounds": args.ld_rounds, "threshold": args.ld_threshold,
                "ncores": args.ncores}
     keep, stats = ld_consistency_screen_genotypes(
-        bed, h.var_index, h.beta / h.se, max_block=args.ld_block_size,
+        bed, h.var_index, h.beta / h.se, n_eff=h.n_eff, max_block=args.ld_block_size,
         seed=args.seed, return_stats=True, **options)
     stats.update(options, n_reference_samples=bed.n_samples,
                  max_block=args.ld_block_size, seed=args.seed)

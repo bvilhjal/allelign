@@ -1,6 +1,6 @@
 # Allelign: reading, aligning and checking genetic effects
 
-Methods report, revision 3 · 20 December 2026 · Allelign 0.3.4 (`d381d4b`)
+Methods report, revision 4 · 22 December 2026 · Allelign 0.3.5 (example run at `d381d4b`)
 
 ## 1. What the aligned table means
 
@@ -231,6 +231,12 @@ The denominator is floored at 10⁻⁶. A χ²₁ comparison is a working
 approximation when the conditional Gaussian model and supplied LD are
 adequate. The final mask also requires leave-one-out confirmation and the
 neighbour/private-effect safeguards described in Section 3.
+
+If sample sizes differ within a window, equal effects have unequal z-scores.
+The screen then puts $z_j\sqrt{\mathrm{median}(N)/N_j}$ in equation (4) and in
+the leave-one-out check. The noise of these values still differs between
+variants, so a valid variant whose N differs from that of close neighbours can
+be dropped.
 
 LD can be dense floating point, int8, low-rank, or supplied by a window
 provider. The integer representation is `round(127 r)` in int8, with 127 on

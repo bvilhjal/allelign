@@ -4,6 +4,6 @@ type: software
 title: allelign
 authors:
   - name: bvilhjal
-version: "0.3.4"
+version: "0.3.5"
 repository-code: "https://github.com/bvilhjal/allelign"
 license: MIT
