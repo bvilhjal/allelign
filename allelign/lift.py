@@ -39,11 +39,17 @@ __all__ = ["CHAIN_FILES", "Chain", "fetch_chain", "read_chain", "load_chain",
 CHAIN_FILES = {
     ("GRCh37", "GRCh38"): (
         "https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz",
-        "5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d"),
+        "3830230bea2d5850e61b088edb25ec667eeb08df555a53ec3ac25c2a3542302d"),
     ("GRCh38", "GRCh37"): (
         "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToHg19.over.chain.gz",
         "14a712e8e147d9fc8e9d87d51977b46f6f8ddb93efbe5d0843d86b6205f587b1"),
 }
+
+#: Files UCSC has since replaced that lift every position as the current one
+#: does. A cached copy stays valid, so offline caches keep working.
+_REPLACED_SHA256 = frozenset([
+    # hg19ToHg38.over.chain.gz until 15 December 2026
+    "5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d"])
 
 #: Lifted positions are kept only on these chromosomes (not alt or random contigs).
 PRIMARY_CHROMOSOMES = frozenset([str(c) for c in range(1, 23)] + ["X", "Y", "MT"])
@@ -88,7 +94,7 @@ def fetch_chain(source, target, *, cache=None, opener=None):
     url, sha256 = CHAIN_FILES[key]
     directory = (Path(cache) if cache is not None else _dl.cache_dir()) / "liftover"
     path = directory / url.rsplit("/", 1)[-1]
-    if path.is_file() and _sha256(path) == sha256:
+    if path.is_file() and _sha256(path) in _REPLACED_SHA256 | {sha256}:
         return path
     directory.mkdir(parents=True, exist_ok=True)
     opener = opener if opener is not None else _dl._open

@@ -4,10 +4,25 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-23
+
 ### Changed
 
-- Split-half LD consistency screening (`ld_consistency_screen*`) now deletes at most one split-confirmed winner per window per round: among non-private above-threshold LOO candidates, if any oppose the LD-weighted rest of the window, only the single largest opposed candidate can override the ordinary winner (provided it is split-flagged; otherwise the ordinary split-confirmed winner is dropped), automatically continuing still-dropping blocks up to 64 rounds (stopping on the first no-drop pass and warning if capped). This eliminates collateral removal of high-z genuine leads beside planted flips while recovering dense clustered adjacent and separated flips.
-- Complete-column `n_eff` validation skips unused median calculations and avoids two full float64 temporaries (~7.9× faster validation at 1.4M rows; byte-identical results).
+- The LD-consistency screen removes at most one variant per window in each
+  pass. From the default four passes, a block still losing variants continues
+  until a pass removes none, for up to 64 passes, and warns if it stops there.
+  When several variants fail, one whose sign the rest of its window opposes
+  goes first. In simulations this kept strong true signals next to a flipped
+  allele and still caught clusters of flips. Screened variant sets can change.
+- Checking a complete `n_eff` column is about 8 times faster at 1.4 million
+  rows, with identical output.
+
+### Fixed
+
+- Liftover works again without a cached chain file. UCSC replaced its
+  hg19-to-hg38 chain on 15 December 2026, and versions up to 0.3.5 reject the
+  new file. Both files lift every position the same way, so cached copies of
+  the old one remain valid.
 
 ## [0.3.5] - 2026-12-22
 

@@ -237,7 +237,7 @@ every listed check.
 | chi-square cap | off | `(beta/se)^2 > max_chisq` |
 | `sd_consistency_mask` | ratio rule, 0.5-2 after median anchoring | inconsistent and untestable rows |
 | `af_concordance_mask` | absolute frequency gap > 0.1 | flagged rows, unless the safety valve below suspends filtering |
-| `ld_consistency_screen` | window 1000, χ² 29.72, 4 rounds (1 drop/window/round; auto-continues up to 64 while dropping) | confirmed LD-inconsistent z |
+| `ld_consistency_screen` | window 1000, χ² 29.72, 4 rounds, at most one drop per window in each; blocks still dropping continue for up to 64 | confirmed LD-inconsistent z |
 
 ### Reference frequencies and dosage SD
 

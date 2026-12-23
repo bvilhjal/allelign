@@ -14,8 +14,8 @@
 \begin{document}
 \begin{center}
 {\LARGE\bfseries\color{navy} Allelign: reading, aligning and\\[3pt]checking genetic effects}\\[9pt]
-{\small Methods report, revision 4\quad |\quad 22 December 2026\\
-Allelign 0.3.5 (example run at \texttt{d381d4b})}
+{\small Methods report, revision 5\quad |\quad 23 December 2026\\
+Allelign 0.3.6 (example run at \texttt{d381d4b})}
 \end{center}
 \vspace{3pt}
 
@@ -74,7 +74,7 @@ MAF / INFO & MAF \ensuremath{\geq} 0.01 and INFO \ensuremath{\geq} 0.7. NaN skip
 Ambiguous alleles & Drop strand-ambiguous pairs & Alignment \\
 Dosage SD & Anchored ratio in [0.5, 2]; untestable rows drop & Explicit Python call \\
 Frequency & Absolute gap \ensuremath{\leq} 0.1; safety valve below & Explicit Python call \\
-LD consistency & Window 1,000; threshold 29.72; four rounds & Python or CLI flag \\
+LD consistency & Window 1,000; threshold 29.72; four to 64 rounds & Python or CLI flag \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -93,7 +93,7 @@ reference coordinates for unambiguous identifiers.
 
 Reference checks ask whether the aligned data agree with the panel used for analysis. The dosage-SD comparison checks the joint consistency of effect, SE, N and frequency [1]. Because phenotype units are often unknown, we anchor its scale before comparing variants. The frequency check compares the same counted allele in both sources. With at least 50 testable variants, if more than 20\% differ by over 0.1, it retains all rows and records why it suspended filtering. We recommend investigating ancestry and frequency orientation in that situation. Missing frequencies are retained as untested by this check; the SD check instead drops untestable rows. The AF and SD thresholds are fixed. With a matched panel of fewer than about 200 samples, frequency noise can cause valid variants to fail, especially rare variants in the SD check.
 
-The LD screen predicts each variant's z-score from neighbours in a random half-window, using the DENTIST statistic [2]. It requires full-window leave-one-out confirmation before dropping a candidate, and protects isolated variants and private effects consistent with the supplied LD. This is an adaptation of the statistic; the published procedure's calibration does not automatically apply. Supplement A gives the working equations.
+The LD screen predicts each variant's z-score from neighbours in a random half-window, using the DENTIST statistic [2]. It requires full-window leave-one-out confirmation before dropping a candidate, and protects isolated variants and private effects consistent with the supplied LD. Each window loses at most one variant per round, and its neighbours are tested again without it. After four rounds, a block still losing variants continues until a round removes none, for up to 64 rounds. This is an adaptation of the statistic; the published procedure's calibration does not automatically apply. Supplement A gives the working equations.
 
 Ancestry mismatch or imprecise LD estimates can make valid associations look inconsistent. Even with matched LD the screen can remove valid variants near a strong signal. For a block with maximum $|z|>30$, Allelign warns if it drops a variant there or the known panel size is below 1,000. The warning leaves the mask unchanged. Inspect the flagged region and check how the result depends on the panel.
 
@@ -150,7 +150,7 @@ Let $P$ denote predictor variants in one random half-window, $j$ a target in the
 T_j=\frac{(z_j-\widehat z_j)^2}{1-R_{jP}R_{PP}^{+}R_{Pj}}.\tag{4}
 \]
 
-Here \texttt{+} denotes the eigenvalue-truncated inverse used in the implementation. All LD entries must use the same counted alleles as the z-scores. The denominator is floored at $10^{-6}$. A $\chi^2_1$ comparison is a working approximation when the conditional Gaussian model and supplied LD are adequate. The final mask also requires leave-one-out confirmation and the neighbour/private-effect safeguards described in Section 3.
+Here \texttt{+} denotes the eigenvalue-truncated inverse used in the implementation. All LD entries must use the same counted alleles as the z-scores. The denominator is floored at $10^{-6}$. A $\chi^2_1$ comparison is a working approximation when the conditional Gaussian model and supplied LD are adequate. The final mask also requires leave-one-out confirmation and the neighbour/private-effect safeguards described in Section 3. If several variants in a window fail the leave-one-out check, the one with the largest residual among those whose sign opposes $\sum_{k\ne j}R_{jk}z_k$ is considered first, because a cluster of flipped alleles can make a correct neighbour look worst.
 
 If sample sizes differ within a window, equal effects have unequal z-scores. The screen then puts $z_j\sqrt{\operatorname{median}(N)/N_j}$ in equation (4) and in the leave-one-out check. The noise of these values still differs between variants, so a valid variant whose N differs from that of close neighbours can be dropped.
 

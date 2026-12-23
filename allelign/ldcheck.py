@@ -781,9 +781,9 @@ def ld_consistency_screen(blocks, z, *, n_eff=None, rounds=DEFAULT_ROUNDS,
     rounds : int
         Passes with fresh random splits. Each window can lose at most one
         variant per pass. The next pass retests its surviving neighbours.
-        For budgets of four to seven passes, a block still dropping rows
-        continues until a pass removes none or eight passes have run.
-        Shorter and longer budgets run exactly as requested.
+        From four passes, a block still dropping variants continues until a
+        pass removes none, for up to 64 passes, and warns if it stops there.
+        Smaller budgets run exactly as requested.
     window, threshold, eigenvalue_floor, seed
         Window size (variants), chi-square cut, pinv truncation and the seed
         of the random splits.

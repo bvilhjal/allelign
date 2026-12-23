@@ -1,6 +1,6 @@
 # Allelign: reading, aligning and checking genetic effects
 
-Methods report, revision 4 · 22 December 2026 · Allelign 0.3.5 (example run at `d381d4b`)
+Methods report, revision 5 · 23 December 2026 · Allelign 0.3.6 (example run at `d381d4b`)
 
 ## 1. What the aligned table means
 
@@ -93,7 +93,7 @@ unless `--no-qc` is set. Its optional LD screen requires `--ld-screen`.
 | Ambiguous alleles | Drop strand-ambiguous pairs | Alignment |
 | Dosage SD | Anchored ratio in [0.5, 2]; untestable rows drop | Explicit Python call |
 | Frequency | Absolute gap ≤ 0.1; safety valve below | Explicit Python call |
-| LD consistency | Window 1,000; threshold 29.72; four rounds | Python or CLI flag |
+| LD consistency | Window 1,000; threshold 29.72; four to 64 rounds | Python or CLI flag |
 
 Alignment first locates a candidate by identifier and checks usable
 coordinates. A known identifier with conflicting coordinates is unmatched.
@@ -130,7 +130,10 @@ can cause valid variants to fail, especially rare variants in the SD check.
 The LD screen predicts each variant's z-score from neighbours in a random
 half-window, using the DENTIST statistic [2]. It requires full-window
 leave-one-out confirmation before dropping a candidate, and protects isolated
-variants and private effects consistent with the supplied LD. This is an
+variants and private effects consistent with the supplied LD. Each window
+loses at most one variant per round, and its neighbours are tested again
+without it. After four rounds, a block still losing variants continues until
+a round removes none, for up to 64 rounds. This is an
 adaptation of the statistic; the published procedure's calibration does not
 automatically apply. Supplement A gives the working equations.
 
@@ -230,7 +233,11 @@ entries must use the same counted alleles as the z-scores.
 The denominator is floored at 10⁻⁶. A χ²₁ comparison is a working
 approximation when the conditional Gaussian model and supplied LD are
 adequate. The final mask also requires leave-one-out confirmation and the
-neighbour/private-effect safeguards described in Section 3.
+neighbour/private-effect safeguards described in Section 3. If several
+variants in a window fail the leave-one-out check, the one with the largest
+residual among those whose sign opposes $\sum_{k\ne j}R_{jk}z_k$ is considered
+first, because a cluster of flipped alleles can make a correct neighbour look
+worst.
 
 If sample sizes differ within a window, equal effects have unequal z-scores.
 The screen then puts $z_j\sqrt{\mathrm{median}(N)/N_j}$ in equation (4) and in

@@ -330,7 +330,9 @@ def build_parser():
     g.add_argument("--ncores", type=int, default=1, help="parallel LD blocks (default 1)")
     g.add_argument("--ld-block-size", type=int, default=2000,
                    help="maximum variants per LD block (default 2000)")
-    g.add_argument("--ld-rounds", type=int, default=_ld_default("DEFAULT_ROUNDS"))
+    g.add_argument("--ld-rounds", type=int, default=_ld_default("DEFAULT_ROUNDS"),
+                   help="screen passes (default 4); from 4, blocks still dropping "
+                        "variants continue for up to 64")
     g.add_argument("--ld-threshold", type=float,
                    default=_ld_default("DEFAULT_THRESHOLD"),
                    help="chi-square cut for an outlier")
