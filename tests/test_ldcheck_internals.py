@@ -181,8 +181,8 @@ def test_a_drop_evicts_the_window_it_retired(monkeypatch):
     monkeypatch.setattr(ldcheck, "_SPLIT_HALF_CACHE_BYTES", 4 * one)
     windows = _counting(monkeypatch, "_window_ld")
     keep = _screen(blocks, z, rounds=4, window=100, seed=1)
-    assert np.flatnonzero(~keep).tolist() == [250, 251]
-    # Round 1 forms four windows and drops 250 and its neighbour; round 2
+    assert np.flatnonzero(~keep).tolist() == [250]
+    # Round 1 forms four windows and drops only 250. Round 2
     # forms the new third window in the evicted one's place (the last still
     # slides back to 300..399); rounds 3 and 4 form nothing.
     assert len(windows) == 5
@@ -365,3 +365,26 @@ def test_a_missing_n_takes_the_median_and_a_wrong_shape_is_refused():
     blocks, z = _ar1_blocks()
     with pytest.raises(ValueError, match="n_eff has shape"):
         _screen(blocks, z, n_eff=np.ones(3))
+
+
+def test_only_incomplete_columns_with_known_n_need_a_median(monkeypatch):
+    n = np.array([[10., 20., np.nan], [11., 0., -1.], [12., 40., np.inf]])
+    calls = []
+    median = np.median
+    monkeypatch.setattr(np, "median", lambda a: calls.append(a.copy()) or median(a))
+    got = ldcheck._check_n_eff(n, n.shape)
+    np.testing.assert_array_equal(got, [[10., 20., 1.], [11., 30., 1.], [12., 40., 1.]])
+    assert not np.shares_memory(got, n)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(calls[0], [20., 40.])
+
+
+def test_no_neighbours_share_the_veto_without_factoring(monkeypatch):
+    m = 60
+    z = np.zeros((m, 2))
+    z[0] = [8., -9.]
+    masks = _counting(monkeypatch, "_window_has_neighbor")
+    factors = _counting(monkeypatch, "_precision_factor")
+    keep = ldcheck.ld_consistency_screen([(np.eye(m), np.arange(m))], z)
+    assert keep.all()
+    assert len(masks) == 1 and not factors

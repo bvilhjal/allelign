@@ -4,6 +4,11 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Changed
+
+- Split-half LD consistency screening (`ld_consistency_screen*`) now deletes at most one split-confirmed winner per window per round: among non-private above-threshold LOO candidates, if any oppose the LD-weighted rest of the window, only the single largest opposed candidate can override the ordinary winner (provided it is split-flagged; otherwise the ordinary split-confirmed winner is dropped), automatically continuing still-dropping blocks up to 64 rounds (stopping on the first no-drop pass and warning if capped). This eliminates collateral removal of high-z genuine leads beside planted flips while recovering dense clustered adjacent and separated flips.
+- Complete-column `n_eff` validation skips unused median calculations and avoids two full float64 temporaries (~7.9× faster validation at 1.4M rows; byte-identical results).
+
 ## [0.3.5] - 2026-12-22
 
 ### Added

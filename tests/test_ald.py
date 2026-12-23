@@ -120,10 +120,12 @@ def test_dense_verbose_and_strong_block_warning(capsys):
     with pytest.warns(RuntimeWarning, match="strong"):
         keep, stats = ld_consistency_screen([(R, np.arange(60))], z, rounds=2,
                                             verbose=True, return_stats=True)
-    assert not keep[:2].any() and stats["n_dropped_strong"] == 2
+    # Removing either member resolves the contradiction. Its partner then
+    # has no LD neighbour to contradict it.
+    assert keep[:2].sum() == 1 and stats["n_dropped_strong"] == 1
     output = capsys.readouterr().out
-    assert "LD screen round 1: dropped 2, 58 remain" in output
-    assert "LD screen round 2: dropped 0, 58 remain" in output
+    assert "LD screen round 1: dropped 1, 59 remain" in output
+    assert "LD screen round 2: dropped 0, 59 remain" in output
     assert "LD screen tested 60 of 60 variants" in output
 
 

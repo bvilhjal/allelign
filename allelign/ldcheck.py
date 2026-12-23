@@ -8,13 +8,14 @@ split-half statistic (Chen et al. 2021, Nat Commun 12:7117)::
     zhat_a = R[a,B] pinv(R[B,B]) z_B
     T_a    = (z_a - zhat_a)^2 / (1 - R[a,B] pinv(R[B,B]) R[B,a])   ~ chi2_1
 
-on random halves of each window, and confirms every flag with the full-window
+on random halves of each window, and checks the largest eligible full-window
 leave-one-out statistic ``T_j = (Omega z)_j^2 / Omega_jj``,
-``Omega = (R + cI)^{-1}``. A confirmed variant is dropped only when it has an
-LD neighbour (``|r| >= min_neighbor_r``) and its residual is not a private
-effect consistent with ``R`` (``|(Omega z)_j| > private_z_ratio |z_j|``). It is
-not the complete published DENTIST pipeline, so its calibration does not
-transfer; validate the mask for the study at hand.
+``Omega = (R + cI)^{-1}``. Only a split-flagged winner can be dropped. It needs
+an LD neighbour (``|r| >= min_neighbor_r``) and a residual too large for a
+private effect (``|(Omega z)_j| > private_z_ratio |z_j|``). Signs that disagree
+with the LD-weighted neighbours get priority. This is not the complete
+published DENTIST pipeline, so its calibration does not transfer. Validate
+the mask for the study at hand.
 
 LD is supplied as blocks ``[(R, idx), ...]`` partitioning the variants. ``R``
 can be a dense float array, an int8 array on ldpred3's ``round(127 r)`` scale,
@@ -53,6 +54,9 @@ DEFAULT_SPLIT_HALF_EIGENVALUE_FLOOR = 1e-3
 #: chi2_1 at p = 5e-8.
 DEFAULT_THRESHOLD = 29.72
 DEFAULT_ROUNDS = 4
+# Allow a still-changing block to continue up to 64 passes at default budgets
+# (stopping immediately on the first no-drop pass) and warn if capped.
+_RETEST_LIMIT = 64
 #: Confirm a flag only when a surviving neighbour has at least this |r|.
 DEFAULT_MIN_NEIGHBOR_R = 0.1
 #: Ridge on the full-window confirmation inverse.
@@ -327,7 +331,7 @@ def _confirmed_drops(ld, z, candidates, threshold, *,
                      ridge=DEFAULT_LOO_RIDGE,
                      private_z_ratio=DEFAULT_PRIVATE_Z_RATIO, shared=None,
                      eigh=_screen_eigh):
-    """Split-half flags that also fail the full-window LOO statistic.
+    """Return at most one split-confirmed LOO winner.
 
     A large z whose ``|(Omega z)_j|`` is at most ``private_z_ratio |z_j|`` is a
     private effect consistent with ``R``; if it is the window's largest
@@ -341,23 +345,38 @@ def _confirmed_drops(ld, z, candidates, threshold, *,
         shared = {}
     if not shared:
         shared["has_nbr"] = _window_has_neighbor(ld, min_neighbor_r)
-        shared["precision"] = _precision_factor(ld, ridge, eigh=eigh)
+        if shared["has_nbr"].any():
+            shared["precision"] = _precision_factor(ld, ridge, eigh=eigh)
+    if "precision" not in shared:
+        return candidates[:0]
     has_nbr = shared["has_nbr"]
     stat, tvec = _precision_apply(shared["precision"], z)
+    stat[~has_nbr] = -np.inf
+    lead = int(np.argmax(stat))
     private = np.abs(tvec) <= private_z_ratio * np.abs(z)
-    eligible = np.where(has_nbr, stat, -np.inf)
-    lead = int(np.argmax(eligible))
-    if eligible[lead] > threshold and private[lead]:
+    if not stat[lead] > threshold or private[lead]:
         return candidates[:0]
-    take = ((stat[candidates] > threshold)
-            & has_nbr[candidates]
-            & ~private[candidates])
-    return candidates[take]
+
+    # A cluster of flipped tags can predict itself, putting the largest
+    # residual just outside it. Give priority to a sign opposed by the rest
+    # of the window. Recoding an allele changes both z_j and its LD-weighted
+    # prediction by the same sign. Genuine opposing effects can also disagree.
+    eligible = (stat > threshold) & ~private
+    if np.count_nonzero(eligible) > 1:
+        others = ld @ z - ld.diagonal() * z
+        opposed = np.flatnonzero(eligible & (z * others < 0))
+        if opposed.size:
+            winner = opposed[np.argmax(stat[opposed])]
+            if winner in candidates:
+                lead = winner
+    # A single bad predictor can make several of its neighbours look bad.
+    # Let the next split test them without it.
+    return candidates[candidates == lead]
 
 
-def _split_half_groups(keep):
+def _split_half_groups(keep, traits):
     groups = {}
-    for trait in range(keep.shape[0]):
+    for trait in traits:
         groups.setdefault(keep[trait].tobytes(), []).append(trait)
     return groups
 
@@ -406,15 +425,15 @@ class _SplitHalfWindows:
             self._charged -= self._entries.pop(key)[1]
 
 
-def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=None,
-                  n_eff=None):
+def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, rounds,
+                  round_limit, bed=None, n_eff=None):
     """Screen one block through every round; return its own masks.
 
     A block's schedule depends only on that block, its z-scores and its own
     random streams, so serial and pooled runs agree by construction. Traits
     whose survivors coincide share each window's LD and factors.
     """
-    block, idx, source_rows, round_seeds = task
+    block, idx, source_rows, root = task
     if bed is not None:
         # Only the small row index crosses the worker boundary. Decode, build
         # and release this block's LD in the same worker.
@@ -423,10 +442,12 @@ def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=Non
     keep = np.ones((n_traits, idx.size), dtype=bool)
     tested = np.zeros((n_traits, idx.size), dtype=bool)
     zb = z[:, idx]
-    dropped = np.zeros((n_traits, len(round_seeds)), dtype=np.int64)
+    dropped = np.zeros((n_traits, round_limit), dtype=np.int64)
     windows = _SplitHalfWindows(block, source_rows)
-    for round_no, round_seed in enumerate(round_seeds):
-        groups = _split_half_groups(keep)
+    active = range(n_traits)
+    groups = _split_half_groups(keep, active)
+    for round_no in range(round_limit):
+        round_seed = root.spawn(1)[0]
         n_before = keep.sum(axis=1)
         for members in groups.values():
             rng = np.random.default_rng(round_seed)
@@ -455,18 +476,28 @@ def _settle_block(task, *, z, window, threshold, eigenvalue_floor, eigh, bed=Non
                         bad = targets[stat > threshold]
                         if bad.size:
                             flagged.append(bad)
-                    if flagged:
-                        candidates = np.unique(np.concatenate(flagged))
+                    # The sliding tail can still contain the preceding
+                    # tile's winner. Defer confirmation until re-tiling.
+                    if flagged and keep[trait, local].all():
+                        candidates = np.concatenate(flagged)
                         drop = _confirmed_drops(ld, zw, candidates, threshold,
                                                 shared=shared, eigh=eigh)
                         if drop.size:
                             keep[trait, local[drop]] = False
         dropped[:, round_no] = n_before - keep.sum(axis=1)
-        if round_no + 1 < len(round_seeds):
-            windows.retain([
-                local for members in _split_half_groups(keep).values()
-                for local in _split_half_tiles(
-                    np.where(keep[members[0]])[0], window)])
+        if round_no + 1 == round_limit:
+            break
+        if round_no + 1 >= rounds:
+            # Never extend a clean trait's schedule because another trait
+            # in the same batch is still dropping variants.
+            active = np.flatnonzero(dropped[:, round_no])
+            if not active.size:
+                break
+        groups = _split_half_groups(keep, active)
+        windows.retain([
+            local for members in groups.values()
+            for local in _split_half_tiles(
+                np.where(keep[members[0]])[0], window)])
     if bed is not None:
         tested &= varies
         return keep, dropped, tested, int((~varies).sum()), no_calls
@@ -513,7 +544,7 @@ def _progress_event(progress, step, done, total):
 
 def _report_screen(keep, tested, per_round, total, *, label, verbose,
                    stats_out, warning_stacklevel, signal, n_samples,
-                   n_too_small, n_no_variation, n_all_missing):
+                   n_too_small, n_no_variation, n_all_missing, capped=False):
     """One trait's counts, drop/untested warnings and verbose printout."""
     n_tested = int(tested.sum())
     n_untested = int((~tested).sum())
@@ -557,6 +588,13 @@ def _report_screen(keep, tested, per_round, total, *, label, verbose,
             f"{label}LD-consistency screen tested {n_tested:,} of {total:,} "
             f"variants. {n_too_small:,} {LD_SCREEN_UNTESTED} of size "
             f"{MIN_WINDOW}.{detail} Kept {n_untested:,} unevaluated.",
+            RuntimeWarning, stacklevel=warning_stacklevel)
+    if capped:
+        warnings.warn(
+            f"{label}LD-consistency screen reached the {per_round.size}-round "
+            f"retest cap while still dropping variants ({int(per_round[-1]):,} "
+            "dropped in the final pass); raise rounds= or inspect the locus "
+            "for dense LD/summary-statistic mismatch.",
             RuntimeWarning, stacklevel=warning_stacklevel)
     if verbose:
         remaining = total
@@ -615,8 +653,10 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
         from .genotypes import _block_seed
         roots = (np.random.SeedSequence(_block_seed(seed, b)).spawn(1)[0]
                  for b in range(len(specs)))
-    tasks = [(*spec, child.spawn(rounds)) for spec, child in zip(specs, roots)]
+    round_limit = max(rounds, _RETEST_LIMIT) if rounds >= DEFAULT_ROUNDS else rounds
+    tasks = [(*spec, child) for spec, child in zip(specs, roots)]
     settle = functools.partial(_settle_block, z=zt, window=window,
+                               rounds=rounds, round_limit=round_limit,
                                threshold=threshold,
                                eigenvalue_floor=eigenvalue_floor, eigh=eigh, bed=bed,
                                n_eff=n_eff)
@@ -640,7 +680,7 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
     n_traits = zt.shape[0]
     keep = np.ones((n_traits, total), dtype=bool)
     tested = np.zeros((n_traits, total), dtype=bool)
-    per_round = np.zeros((n_traits, rounds), dtype=np.int64)
+    per_round = np.zeros((n_traits, round_limit), dtype=np.int64)
     n_no_variation = n_all_missing = n_too_small = 0
     max_abs_z = 0.
     n_strong = np.zeros(n_traits, dtype=np.int64)
@@ -663,15 +703,20 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
             dropped_strong += strong * dropped.sum(axis=1)
     stats = []
     for trait in range(n_traits):
+        end = rounds
+        while end < round_limit and per_round[trait, end - 1]:
+            end += 1
         stats.append(_report_screen(
-            keep[trait], tested[trait], per_round[trait], total,
+            keep[trait], tested[trait], per_round[trait, :end], total,
             label="" if single else f"z column {trait}: ", verbose=verbose,
             stats_out=stats_out, warning_stacklevel=warning_stacklevel + 1,
             signal=dict(n_strong_blocks=int(n_strong[trait]),
                         n_dropped_strong=int(dropped_strong[trait])),
             n_samples=None if bed is None else bed.n_samples,
             n_too_small=n_too_small, n_no_variation=n_no_variation,
-            n_all_missing=n_all_missing))
+            n_all_missing=n_all_missing,
+            capped=bool(round_limit > rounds and end == round_limit
+                        and per_round[trait, end - 1] > 0)))
     if bed is not None:
         stats[0].update(n_blocks=len(specs), n_no_variation=n_no_variation,
                         n_all_missing=n_all_missing, max_abs_z=max_abs_z)
@@ -703,7 +748,8 @@ def _check_n_eff(n_eff, shape):
                          f"{tuple(shape)}")
     known = np.isfinite(n_eff) & (n_eff > 0)
     for column, ok in zip(np.atleast_2d(n_eff.T), np.atleast_2d(known.T)):
-        column[~ok] = np.median(column[ok]) if ok.any() else 1.0
+        if not ok.all():
+            column[~ok] = np.median(column[ok]) if ok.any() else 1.0
     return n_eff if np.ptp(n_eff, axis=0).any() else None
 
 
@@ -733,8 +779,11 @@ def ld_consistency_screen(blocks, z, *, n_eff=None, rounds=DEFAULT_ROUNDS,
         to its median N. A window with one N is screened as without
         ``n_eff``. A missing N (not positive and finite) takes the median.
     rounds : int
-        Passes with fresh random splits; outliers are removed as found, so a
-        later pass can see a variant masked by a bad neighbour.
+        Passes with fresh random splits. Each window can lose at most one
+        variant per pass. The next pass retests its surviving neighbours.
+        For budgets of four to seven passes, a block still dropping rows
+        continues until a pass removes none or eight passes have run.
+        Shorter and longer budgets run exactly as requested.
     window, threshold, eigenvalue_floor, seed
         Window size (variants), chi-square cut, pinv truncation and the seed
         of the random splits.
