@@ -332,7 +332,7 @@ def build_parser():
                    help="maximum variants per LD block (default 2000)")
     g.add_argument("--ld-rounds", type=int, default=_ld_default("DEFAULT_ROUNDS"),
                    help="screen passes (default 4); from 4, blocks still dropping "
-                        "variants continue for up to 64")
+                        "variants continue for up to 64 (or this many, if more)")
     g.add_argument("--ld-threshold", type=float,
                    default=_ld_default("DEFAULT_THRESHOLD"),
                    help="chi-square cut for an outlier")

@@ -233,8 +233,10 @@ entries must use the same counted alleles as the z-scores.
 The denominator is floored at 10⁻⁶. A χ²₁ comparison is a working
 approximation when the conditional Gaussian model and supplied LD are
 adequate. The final mask also requires leave-one-out confirmation and the
-neighbour/private-effect safeguards described in Section 3. If several
-variants in a window fail the leave-one-out check, the one with the largest
+neighbour/private-effect safeguards described in Section 3. If the
+window's largest residual is a private effect, nothing in that window is
+dropped, so a flipped allele near a strong signal can remain. Otherwise, if
+several variants fail the leave-one-out check, the one with the largest
 residual among those whose sign opposes $\sum_{k\ne j}R_{jk}z_k$ is considered
 first, because a cluster of flipped alleles can make a correct neighbour look
 worst.

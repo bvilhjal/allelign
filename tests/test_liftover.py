@@ -153,12 +153,17 @@ def test_fetch_chain_downloads_once_and_checks_the_checksum(tmp_path, monkeypatc
     assert calls == [url]
     # A cached copy of the file UCSC replaced needs no download; any other does.
     first.write_bytes(b"replaced")
-    monkeypatch.setattr(lo, "_REPLACED_SHA256", frozenset([hashlib.sha256(b"replaced").hexdigest()]))
+    monkeypatch.setitem(lo._REPLACED_SHA256, ("GRCh37", "GRCh38"), hashlib.sha256(b"replaced").hexdigest())
     lo.fetch_chain("GRCh37", "GRCh38", cache=tmp_path, opener=_fake_opener(payload, calls))
     assert calls == [url] and first.read_bytes() == b"replaced"
     first.write_bytes(b"damaged")
     lo.fetch_chain("GRCh37", "GRCh38", cache=tmp_path, opener=_fake_opener(payload, calls))
     assert calls == [url, url] and first.read_bytes() == payload
+    # The replaced file is valid in its own direction only.
+    monkeypatch.setitem(lo.CHAIN_FILES, ("GRCh38", "GRCh37"), lo.CHAIN_FILES["GRCh37", "GRCh38"])
+    first.write_bytes(b"replaced")
+    lo.fetch_chain("GRCh38", "GRCh37", cache=tmp_path, opener=_fake_opener(payload, calls))
+    assert calls == [url] * 3 and first.read_bytes() == payload
     first.unlink()
     with pytest.raises(ValueError, match="SHA-256"):
         lo.fetch_chain("GRCh37", "GRCh38", cache=tmp_path,

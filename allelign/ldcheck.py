@@ -715,7 +715,7 @@ def _run_screen(specs, z, total, *, rounds, window, threshold,
             n_samples=None if bed is None else bed.n_samples,
             n_too_small=n_too_small, n_no_variation=n_no_variation,
             n_all_missing=n_all_missing,
-            capped=bool(round_limit > rounds and end == round_limit
+            capped=bool(rounds >= DEFAULT_ROUNDS and end == round_limit
                         and per_round[trait, end - 1] > 0)))
     if bed is not None:
         stats[0].update(n_blocks=len(specs), n_no_variation=n_no_variation,
@@ -782,8 +782,8 @@ def ld_consistency_screen(blocks, z, *, n_eff=None, rounds=DEFAULT_ROUNDS,
         Passes with fresh random splits. Each window can lose at most one
         variant per pass. The next pass retests its surviving neighbours.
         From four passes, a block still dropping variants continues until a
-        pass removes none, for up to 64 passes, and warns if it stops there.
-        Smaller budgets run exactly as requested.
+        pass removes none, for up to 64 passes (``rounds``, if larger), and
+        warns if it stops there. Smaller budgets run exactly as requested.
     window, threshold, eigenvalue_floor, seed
         Window size (variants), chi-square cut, pinv truncation and the seed
         of the random splits.

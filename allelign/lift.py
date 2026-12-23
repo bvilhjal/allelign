@@ -47,9 +47,10 @@ CHAIN_FILES = {
 
 #: Files UCSC has since replaced that lift every position as the current one
 #: does. A cached copy stays valid, so offline caches keep working.
-_REPLACED_SHA256 = frozenset([
-    # hg19ToHg38.over.chain.gz until 15 December 2026
-    "5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d"])
+_REPLACED_SHA256 = {
+    # until 15 December 2026
+    ("GRCh37", "GRCh38"): "5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d",
+}
 
 #: Lifted positions are kept only on these chromosomes (not alt or random contigs).
 PRIMARY_CHROMOSOMES = frozenset([str(c) for c in range(1, 23)] + ["X", "Y", "MT"])
@@ -94,7 +95,7 @@ def fetch_chain(source, target, *, cache=None, opener=None):
     url, sha256 = CHAIN_FILES[key]
     directory = (Path(cache) if cache is not None else _dl.cache_dir()) / "liftover"
     path = directory / url.rsplit("/", 1)[-1]
-    if path.is_file() and _sha256(path) in _REPLACED_SHA256 | {sha256}:
+    if path.is_file() and _sha256(path) in (sha256, _REPLACED_SHA256.get(key)):
         return path
     directory.mkdir(parents=True, exist_ok=True)
     opener = opener if opener is not None else _dl._open

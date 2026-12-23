@@ -345,7 +345,7 @@ The screen takes LD as `[(R, idx), …]` blocks partitioning the variants. `R` c
 `align --ncores` defaults to 1. For parallel screening, use a reentrant BLAS
 pinned to one thread and budget memory for one LD block per worker.
 
-**How it works.** Each window is split at random into halves. Each half predicts the other through the LD (DENTIST's statistic, Chen et al. 2021). A flag is confirmed by the full-window leave-one-out statistic. The variant is dropped only if it has an LD neighbour and is not a private effect consistent with `R`.
+**How it works.** Each window is split at random into halves. Each half predicts the other through the LD (DENTIST's statistic, Chen et al. 2021). A flag is confirmed by the full-window leave-one-out statistic. The variant is dropped only if it has an LD neighbour and is not a private effect consistent with `R`. If the window's largest residual is a private effect, nothing in that window is dropped, so a flipped allele near a strong signal can remain.
 
 **Unequal sample sizes.** For the same effect, a variant measured in more people
 has a larger z-score. Pass the original z-scores and `n_eff=`, as

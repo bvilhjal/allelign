@@ -125,4 +125,6 @@ def test_retesting_is_bounded_and_short_runs_keep_their_budget(monkeypatch):
         keep_cap, stats_cap = ldcheck.ld_consistency_screen(
             [(r, rows)], z, rounds=4, return_stats=True)
     assert stats_cap["per_round"] == [1] * 6
+    with pytest.warns(RuntimeWarning, match="7-round retest cap"):   # a budget above the limit
+        ldcheck.ld_consistency_screen([(r, rows)], z, rounds=7)
     assert (~keep_cap[tags]).sum() == 6
