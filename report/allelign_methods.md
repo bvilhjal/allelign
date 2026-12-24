@@ -1,6 +1,6 @@
 # Allelign: reading, aligning and checking genetic effects
 
-Methods report, revision 5 · 23 December 2026 · Allelign 0.3.6 (example run at `d381d4b`)
+Methods report, revision 6 · 24 December 2026 · Allelign 0.3.7 (example run at `d381d4b`)
 
 ## 1. What the aligned table means
 

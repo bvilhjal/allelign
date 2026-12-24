@@ -4,6 +4,22 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-24
+
+### Fixed
+
+- A frequency difference exactly at the cutoff now passes even when
+  subtraction rounds it just above the limit. This can also prevent the
+  safety check from suspending genuine exclusions.
+- Catalog headers now prefer an explicit effective sample size over a total,
+  as the upload reader does. This can change fitted results. The new
+  `allelign.catalog.catalog_n_source` reports the column kind and multiplier.
+
+### Changed
+
+- Duplicate checks are faster on files with mostly unique IDs and keep the
+  same rows.
+
 ## [0.3.6] - 2026-12-23
 
 ### Changed

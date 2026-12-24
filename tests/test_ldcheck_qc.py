@@ -930,3 +930,15 @@ def test_missing_identifier_tokens_are_not_duplicates():
                   n_eff=np.full(n, 1e4), eaf=np.full(n, 0.3), info=np.ones(n))
     keep, log = qc_sumstats(ss)[:2]
     assert keep.all() and log["n_drop_duplicate"] == 0
+
+
+def test_af_decimal_tie_cannot_suspend_genuine_exclusions():
+    af = np.full(50, .3)
+    af[:10] = .46
+    af[10] = .4
+    keep, log, _ = af_concordance_mask(af, np.full(50, .3))
+    np.testing.assert_array_equal(keep, np.arange(50) >= 10)
+    assert log["max_af_diff"] == .1 and log["n_flagged_af_diff"] == 10
+    af[10] += 1e-14
+    _, log, _ = af_concordance_mask(af, np.full(50, .3))
+    assert not log["applied"] and "more than 0.1," in log["not_applied_reason"]

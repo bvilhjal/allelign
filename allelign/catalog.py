@@ -1,13 +1,10 @@
-"""Header rules for streamed GWAS Catalog normalisation.
+"""Header rules for streamed GWAS Catalog normalisation."""
 
-This deposit profile preserves the Catalog consumers' column priorities and
-output names. It is deliberately narrower than the general sumstats reader:
-``n`` here records reported sample size, not an inferred effective N; the
-consumer must apply its study-specific sample-size policy.
-"""
+from .sumstats import _EFFECTIVE_N_NAMES, _N_COLUMN_SCALE
 
-__all__ = ["resolve_gwas_catalog_columns"]
+__all__ = ["resolve_gwas_catalog_columns", "catalog_n_source"]
 
+_TOTAL_N_NAMES = ("n", "sample_size", "n_total")
 _ALIASES = {
     "rsid": ("hm_rsid", "rsid", "rs_id", "variant_id"),
     "chrom": ("hm_chrom", "chromosome", "chr"),
@@ -18,12 +15,28 @@ _ALIASES = {
     "se": ("standard_error", "se", "standarderror"),
     "eaf": ("hm_effect_allele_frequency", "effect_allele_frequency", "eaf"),
     "pval": ("p_value", "pvalue", "p"),
-    "n": ("n", "sample_size", "n_total"),
+    "n": _EFFECTIVE_N_NAMES + _TOTAL_N_NAMES,
 }
 _ODDS = ("hm_odds_ratio", "odds_ratio")
 # A z-score with a standard error IS an effect: beta = z * se, sign included.
 _ZSCORE = ("hm_z_score", "z_score", "zscore", "z")
 _REQUIRED = ("rsid", "effect_allele", "other_allele", "se")
+
+
+def catalog_n_source(column):
+    """Return (kind, multiplier) for the header selected as ``mapping.get("n")``.
+
+    ``variant_n`` is already effective after multiplying by this factor once.
+    ``reported_total`` needs a study-specific case/control conversion.
+    A missing column gives ``none``, a provider-specific name ``unknown``.
+    """
+    if column is None:
+        return "none", 1.0
+    name = column.strip().lower()
+    if name in _EFFECTIVE_N_NAMES:
+        return "variant_n", _N_COLUMN_SCALE.get(name, 1.0)
+    return ("reported_total" if name in _TOTAL_N_NAMES else "unknown"), 1.0
+
 
 def resolve_gwas_catalog_columns(fieldnames, extra_aliases=None):
     """Map normalised names onto whichever harmonised layout this file uses.
@@ -35,7 +48,8 @@ def resolve_gwas_catalog_columns(fieldnames, extra_aliases=None):
     come from one orientation: harmonised when a complete set is available,
     submitted otherwise. Provider allele/effect aliases choose their own
     orientation first. This is header-only: consumers keep their streaming
-    row filters and their sample-size provenance.
+    row filters and their sample-size provenance. Effective N takes priority
+    over total N. Use :func:`catalog_n_source` for the chosen kind and scale.
     """
     have = {}
     for field in (fieldnames or []):
@@ -46,6 +60,8 @@ def resolve_gwas_catalog_columns(fieldnames, extra_aliases=None):
         # column (``beta`` beside ``all_inv_var_meta_beta``) cannot override
         # the explicit mapping.
         aliases[target] = tuple(names) + tuple(aliases.get(target, ()))
+    if extra_aliases and "n" in extra_aliases:
+        aliases["n"] = sorted(aliases["n"], key=lambda a: a not in _EFFECTIVE_N_NAMES)
     mapping = {}
     for target, names in aliases.items():
         for alias in names:

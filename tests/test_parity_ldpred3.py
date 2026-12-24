@@ -200,7 +200,8 @@ def test_sd_consistency_mask_matches_ldpred3(rule):
     beta = rng.normal(0, 0.01, m)
     chrom = rng.choice(["1", "chr2", "X", "23"], m)
     info = rng.uniform(0.5, 1, m)
-    for kwargs in ({}, {"info": info}, {"chrom": chrom}):
+    floors = dict(min_sd_ref=0.05, min_sd_ss=0.1)  # ldpred3 lowers the prive defaults
+    for kwargs in (floors, {**floors, "info": info}, {**floors, "chrom": chrom}):
         a = A_qc.sd_consistency_mask(beta, se, n, af, rule=rule, **kwargs)
         b = L_qc.sd_consistency_mask(beta, se, n, af, rule=rule, **kwargs)
         np.testing.assert_array_equal(a[0], b[0])

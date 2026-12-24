@@ -186,3 +186,17 @@ def test_catalog_provider_effect_override_keeps_submitted_alleles():
 def test_catalog_schema_rejects_an_effect_without_direction():
     with pytest.raises(ValueError, match="beta/odds_ratio/z_score"):
         resolve_gwas_catalog_columns(["rsid", "effect_allele", "other_allele", "se", "p"])
+
+
+@pytest.mark.parametrize("column", ["N_eff", "NEff", "N_effective", "Effective_N",
+                                    "all_inv_var_meta_effective"])
+def test_catalog_effective_n_precedes_total(column):
+    header = ["rsid", "effect_allele", "other_allele", "beta", "se", "N", column]
+    mapping, _, _ = resolve_gwas_catalog_columns(header)
+    assert mapping["n"] == column
+    from allelign.catalog import catalog_n_source
+    scale = 4 if column == "all_inv_var_meta_effective" else 1
+    assert catalog_n_source(mapping["n"]) == ("variant_n", scale)
+    assert catalog_n_source("N") == ("reported_total", 1)
+    assert catalog_n_source(None) == ("none", 1)
+    assert catalog_n_source("custom") == ("unknown", 1)

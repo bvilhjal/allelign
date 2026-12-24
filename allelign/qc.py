@@ -42,6 +42,25 @@ def _hwe_variance(af):
     return 2.0 * af * (1.0 - af)
 
 
+def _duplicates(ss):
+    """Replace missing IDs by locus and alleles, then mark every occurrence of a repeated key."""
+    ids = ss.id
+    keys = ids.tolist() if type(ids) is np.ndarray and ids.dtype == object else list(ids)
+    if not all(keys) or not MISSING_IDS.isdisjoint(keys):
+        for i, v in enumerate(keys):
+            if not v or v in MISSING_IDS:
+                a, b = ss.ea[i], ss.oa[i]
+                if a > b:
+                    a, b = b, a
+                keys[i] = (str(ss.chrom[i]), int(ss.pos[i]), a, b)
+    remaining = dict.fromkeys(keys, True)
+    if len(remaining) == len(keys):
+        return np.zeros(len(ss), dtype=bool)
+    # The first visit removes the key. A second visit marks all its rows.
+    repeated = {k for k in keys if not remaining.pop(k, False)}
+    return np.array([k in repeated for k in keys], dtype=bool)
+
+
 def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
                 min_maf=0.01, min_info=0.7, max_chisq=None,
                 drop_duplicates=True, status=None):
@@ -105,25 +124,7 @@ def qc_sumstats(ss, *, min_n_ratio=0.7, min_n_anchor="median",
     keep &= valid
 
     if drop_duplicates:
-        ids = ss.id
-        bad = [i for i, v in enumerate(ids) if not v or v in MISSING_IDS]
-        if bad:
-            keys = list(ids)
-            for i in bad:
-                a, b = ss.ea[i], ss.oa[i]
-                if a > b:
-                    a, b = b, a
-                keys[i] = (str(ss.chrom[i]), int(ss.pos[i]), a, b)
-        else:
-            keys = ids
-        seen_once, repeated = set(), set()
-        for k in keys:
-            if k in seen_once:
-                repeated.add(k)
-            else:
-                seen_once.add(k)
-        dup = (np.array([k in repeated for k in keys], dtype=bool)
-               if repeated else np.zeros(n, dtype=bool))
+        dup = _duplicates(ss)
         log["n_drop_duplicate"] = int((keep & dup).sum())
         _st.mark(status, _st.DUPLICATE, dup)
         keep &= ~dup
@@ -335,7 +336,10 @@ def af_concordance_mask(af_gwas, af_ref, *, max_af_diff=0.1,
     testable = np.isfinite(af_gwas) & np.isfinite(af_ref)
     with np.errstate(invalid="ignore"):
         abs_diff = np.abs(af_gwas - af_ref)
-    fail = testable & (abs_diff > max_af_diff)
+    # Subtraction on [0, 1] can put a decimal tie just over the limit.
+    # Resolve it before counting failures for the safety valve.
+    cutoff = min(1.0, max_af_diff + np.finfo(float).eps)
+    fail = testable & (abs_diff > cutoff)
     n_testable = int(testable.sum())
     frac = float(fail.sum() / n_testable) if n_testable else 0.0
 
@@ -470,10 +474,11 @@ def impute_n_eff(se, af_ref, n_total, *, anchor_quantile=0.99,
         maf = np.round(np.minimum(af_ref[idx], 1.0 - af_ref[idx]), 12)
         order = np.argsort(maf, kind="stable")
         sorted_maf = maf[order]
-        # Each row goes to the bin of the first row sharing its frequency.
-        first = np.searchsorted(sorted_maf, sorted_maf, side="left")
-        bin_of = first * n_bins // idx.size
-        parts = np.split(idx[order], np.flatnonzero(np.diff(bin_of)) + 1)
+        # Move cuts past ties so every row of a tie stays in its first bin.
+        cuts = (np.arange(1, n_bins) * idx.size + n_bins - 1) // n_bins
+        cuts = np.unique(np.searchsorted(sorted_maf, sorted_maf[cuts - 1],
+                                         side="right"))
+        parts = np.split(idx[order], cuts[cuts < idx.size])
     if len(parts) > 1:
         per_bin = np.array([np.quantile(n_raw[part], anchor_quantile)
                             for part in parts])

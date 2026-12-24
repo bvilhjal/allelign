@@ -65,11 +65,11 @@ class ColumnMappingError(ValueError):
     """A column override cannot be resolved, or a layout is inconsistent."""
 
 
-#: Column aliases (lower-cased) -> canonical field, in priority order. The
-#: first block of every list is ldpred3's, unchanged, so any file ldpred3 maps
-#: maps identically here; later entries only add coverage. One exception: for
-#: ``n_eff`` an effective-N name (``_EFFECTIVE_N_NAMES``) wins over a total-N
-#: alias, so ``Effective_N`` beside ``N`` gives N from ``Effective_N``.
+#: Already effective, even when total N or case and control counts coexist.
+_EFFECTIVE_N_NAMES = ("n_eff", "neff", "n_effective", "effective_n",
+                      "all_inv_var_meta_effective")
+
+#: Column aliases (lower-cased) -> canonical field, in priority order.
 COLUMN_ALIASES = {
     "id": ["snp", "rsid", "rs", "id", "variant_id", "markername", "snpid",
            "marker", "rs_id",
@@ -98,9 +98,8 @@ COLUMN_ALIASES = {
              "all_inv_var_meta_p", "inv_var_meta_p"],
     "log10p": ["log10p", "mlogp", "neg_log_10_p_value", "neglog10p",
                "log10_p", "-log10p", "neg_log10_p"],
-    "n_eff": ["n_eff", "neff", "n", "sample_size", "totalsamplesize",
+    "n_eff": [*_EFFECTIVE_N_NAMES, "n", "sample_size", "totalsamplesize",
               "n_samples", "n_total", "obs_ct", "n_complete_samples",
-              "n_effective", "effective_n", "all_inv_var_meta_effective",
               "samplesize", "n_sample", "total_sample_size"],
     "n_cases": ["n_cases", "ncases", "n_case", "ncase", "nca", "cases",
                 "num_cases", "n_cas"],
@@ -122,11 +121,6 @@ COLUMN_ALIASES = {
 # PLINK's additive effect and REGENIE's covariate-adjusted marginal effect.
 # Other ADD-* labels include interactions and gene-level omnibus tests.
 _ADDITIVE_TESTS = frozenset(("ADD", "ADD-CONDTL"))
-
-#: N-column names that already are an effective N: preferred over a total-N
-#: column and kept even when case and control counts are present.
-_EFFECTIVE_N_NAMES = frozenset({"n_eff", "neff", "n_effective", "effective_n",
-                                "all_inv_var_meta_effective"})
 
 #: Effective-N columns stored on another scale, with the factor that puts
 #: them on the balanced case-control scale ``4/(1/N_case + 1/N_control)``.
@@ -286,10 +280,6 @@ def _build_colmap(header, overrides):
     lower = [h.strip().lower() for h in header]
     colmap = {}
     for field, aliases in COLUMN_ALIASES.items():
-        if field == "n_eff":
-            # Effective-N names first, so an ``Effective_N`` column is not
-            # shadowed by a total ``N`` listed earlier in the aliases.
-            aliases = sorted(aliases, key=lambda a: a not in _EFFECTIVE_N_NAMES)
         for a in aliases:
             if a in lower:
                 colmap[field] = lower.index(a)

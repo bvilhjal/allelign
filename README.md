@@ -23,7 +23,7 @@ pip install "allelign[fast] @ git+https://github.com/bvilhjal/allelign.git"
 pip install -e "../allelign[fast]"
 ```
 
-This guide describes version 0.3.6. Use the source checkout if the installed
+This guide describes version 0.3.7. Use the source checkout if the installed
 version is older. The [methods report](report/allelign_methods.pdf) explains
 the alignment rules, diagnostic limits and worked examples. Its
 [reproduction instructions](report/README.md) include the source data.
@@ -154,5 +154,5 @@ Parts of the code and documentation were generated with AI assistance and review
 
 ## Status
 
-Version 0.3.6. MIT licence. If you use allelign, please cite it — see
+Version 0.3.7. MIT licence. If you use allelign, please cite it — see
 [CITATION.cff](CITATION.cff).
