@@ -4,6 +4,8 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-28
+
 ### Changed
 
 - The LD screen reads only a window's rows of a low-rank LD factor.
