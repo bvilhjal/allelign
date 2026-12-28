@@ -14,16 +14,15 @@ import pytest
 
 LDPRED3_PRIVATE_IMPORTS = {
     "allelign._common": [
-        "atomic_text", "finite_control", "integer_at_least", "validate_seed"],
+        "atomic_text", "finite_control", "integer_at_least", "validate_boolean",
+        "validate_seed"],
     "allelign.align": [
         "_CACHE_ATTR", "_INDEX_CACHE_LOCK", "_ReferenceLoci", "_factorize",
         "_query_locus", "_reference_coverage", "_rows", "_variant_indices"],
     "allelign.ldcheck": [
-        "_SPLIT_HALF_CACHE_BYTES", "_SplitHalfWindows", "_at_median_n",
-        "_check_n_eff", "_precision_apply",
-        "_split_half_apply", "_split_half_groups", "_split_half_tiles",
-        "_window_has_neighbor", "_window_ld"],
-    "allelign.qc": ["_autosome_mask"],
+        "_FLOOR_TOLERANCE", "_SHIFT_GRID", "_SplitHalfWindows", "_at_median_n",
+        "_check_n_eff", "_precision_apply", "_ridge_for_floor",
+        "_split_half_tiles", "_window_ld"],
     "allelign.sumstats": ["_n_eff_scalar_value"],
 }
 
