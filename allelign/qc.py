@@ -198,6 +198,14 @@ def sd_consistency_mask(beta, se, n_eff, af_ref, *, info=None, chrom=None,
     variant this check cannot test (non-finite ``sd_ss``/``sd_ref`` or
     ``sd_ref < min_sd_ref``) is *dropped*.
 
+    With few cases, the SE of a logistic fit reflects the genotype SD of the
+    cases, ``sd1 = sqrt(2 f1 (1 - f1))`` with ``logit f1 = logit f + beta``. A
+    strong association then moves ``sd_ss`` from ``sd_ref`` towards ``sd1``, so
+    the upper limits use the larger of the two and the lower limits, including
+    ``min_sd_ss``, are multiplied by ``min(1, sd1/sd_ref)``. ``beta`` enters as
+    ``2 beta / scale``, where ``scale`` is the median anchor (2 for a logistic
+    fit). Weak effects barely move the limits, whatever the trait's units.
+
     Parameters
     ----------
     beta, se, n_eff : array_like
@@ -215,7 +223,7 @@ def sd_consistency_mask(beta, se, n_eff, af_ref, *, info=None, chrom=None,
         ``"ratio"`` keeps ``sd_ratio_bounds[0] <= sd_ss/sd_ref <=
         sd_ratio_bounds[1]``. ``"prive"`` is the published asymmetric rule:
         drop ``sd_ss < 0.5 sd_ref``, ``sd_ss > sd_ref + sd_excess`` or
-        ``sd_ss < min_sd_ss``.
+        ``sd_ss < min_sd_ss``. Both follow strong effects as described above.
 
     Returns
     -------
@@ -244,35 +252,37 @@ def sd_consistency_mask(beta, se, n_eff, af_ref, *, info=None, chrom=None,
             return None
         return float(np.median(sd_ref[sel] / sd_ss[sel]))
 
-    if chrom is None:
-        scale = _scale()
-        if scale is not None:
-            sd_ss = sd_ss * scale
-    else:
+    scale = _scale()
+    if chrom is not None:
         auto = _autosome_mask(chrom, beta.size)
         n_nonautosomal = int((~auto).sum())
-        global_scale = _scale()
         auto_scale = _scale(auto, min_count=50)
         nonauto_scale = _scale(~auto, min_count=50)
         if auto_scale is None:
-            auto_scale = nonauto_scale if nonauto_scale is not None else global_scale
+            auto_scale = nonauto_scale if nonauto_scale is not None else scale
         if nonauto_scale is None:
-            nonauto_scale = auto_scale if auto_scale is not None else global_scale
-        if auto_scale is not None:
-            sd_ss = np.where(auto, sd_ss * auto_scale, sd_ss * nonauto_scale)
+            nonauto_scale = auto_scale
+        if scale is not None:
+            scale = np.where(auto, auto_scale, nonauto_scale)
+    if scale is None:
+        scale = 1.0
+    sd_ss = sd_ss * scale
 
     if rule not in ("ratio", "prive"):
         raise ValueError("rule must be 'ratio' or 'prive'")
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = sd_ss / sd_ref
+    # SD at the frequency the effect implies in cases, relative to sd_ref.
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        shift = np.exp(beta / scale)
+        shift = 1.0 / (af_ref * shift + (1.0 - af_ref) / shift)
+    low, high = np.minimum(shift, 1.0), np.maximum(shift, 1.0)
     testable = finite & (sd_ref >= min_sd_ref)
     if rule == "ratio":
         lo, hi = sd_ratio_bounds
-        too_low = ratio < lo
-        too_high = ratio > hi
+        too_low = sd_ss < lo * low * sd_ref
+        too_high = sd_ss > hi * high * sd_ref
     else:
-        too_low = (sd_ss < 0.5 * sd_ref) | (sd_ss < min_sd_ss)
-        too_high = sd_ss > sd_ref + sd_excess
+        too_low = sd_ss < low * np.maximum(0.5 * sd_ref, min_sd_ss)
+        too_high = sd_ss > high * sd_ref + sd_excess
     keep = testable & ~too_low & ~too_high
 
     dropped = testable & ~keep

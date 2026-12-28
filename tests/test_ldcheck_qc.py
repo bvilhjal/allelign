@@ -643,6 +643,54 @@ def test_both_sd_rules_catch_gross_n_inflation():
         assert not keep[bad].any(), rule
 
 
+def _logistic_beta_se(f0, odds, case_fraction, n):
+    """Large-sample log odds ratio and SE of a logistic fit on the genotype.
+
+    Controls are in Hardy-Weinberg proportions and the odds are log-additive.
+    The SE is the inverse information of the 2 x 2 fit over the three genotypes.
+    """
+    g = np.arange(3.0)
+    controls = np.array([(1 - f0) ** 2, 2 * f0 * (1 - f0), f0 ** 2])
+    cases = controls * odds ** g
+    cases /= cases.sum()
+    total = case_fraction * cases + (1 - case_fraction) * controls
+    risk = case_fraction * cases / total
+    X = np.column_stack([np.ones(3), g])
+    info = n * X.T @ (X * (total * risk * (1 - risk))[:, None])
+    return np.log(odds), np.sqrt(np.linalg.inv(info)[1, 1])
+
+
+@pytest.mark.parametrize("settings", [
+    {"rule": "ratio"}, {"rule": "prive", "min_sd_ref": 0.02, "min_sd_ss": 0.02},
+    {"rule": "prive", "min_sd_ref": 0.2}])
+@pytest.mark.parametrize("case_fraction", [0.005, 0.05, 0.5, 0.9])
+def test_sd_rules_keep_strong_logistic_associations(settings, case_fraction):
+    # 5,000 cases or controls, whichever is fewer. Half the rows have no
+    # effect and set the median anchor. The strong ones include risk and
+    # protective alleles, some nearly absent from the cases.
+    n = 5_000 / min(case_fraction, 1 - case_fraction)
+    weak = [(f, 1.0) for f in np.linspace(0.02, 0.98, 400)]
+    strong = [(f, odds) for f in np.linspace(0.02, 0.98, 25)
+              for odds in (1 / 30, 0.1, 0.3, 0.6, 1.7, 3.0, 10.0, 30.0)]
+    af, odds = np.array(weak + strong).T
+    beta, se = np.array([_logistic_beta_se(f, o, case_fraction, n)
+                         for f, o in zip(af, odds)]).T
+    n_eff = np.full(af.size, 4 * n * case_fraction * (1 - case_fraction))
+    testable = 2 * af * (1 - af) >= settings.get("min_sd_ref", 0.05) ** 2
+    # Counting the other allele changes the sign of the effect, not the check.
+    for b, f in ((beta, af), (-beta, 1 - af)):
+        keep, _, _ = sd_consistency_mask(b, se, n_eff, f, **settings)
+        np.testing.assert_array_equal(keep, testable)
+    # A frequency 0.15 too low and an SE off by 2.2 still fail without an effect.
+    null = np.flatnonzero((odds == 1) & (af > 0.2) & (af < 0.35))[::4]
+    af[null] -= 0.15
+    se[0:400:40] *= 2.2
+    keep, _, _ = sd_consistency_mask(beta, se, n_eff, af, **settings)
+    assert not keep[0:400:40].any()
+    if settings["rule"] == "prive":
+        assert not keep[null].any()
+
+
 def test_sd_rule_is_validated():
     beta, se, n_eff, af, _ = _consistent_sumstats(m=50)
     with pytest.raises(ValueError, match="rule must be"):
