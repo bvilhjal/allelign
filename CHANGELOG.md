@@ -4,6 +4,19 @@ All notable changes are recorded here, in [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Changed
+
+- The LD screen reads only a window's rows of a low-rank LD factor.
+
+### Fixed
+
+- The SD check no longer drops strong associations in GWAS with few cases.
+  There the standard error reflects the genotype SD of the cases, so the
+  strongest risk and protective alleles looked inconsistent with the
+  reference. The limits now widen towards the SD at the frequency the effect
+  implies in cases, under both rules. Weak effects barely move them. Filtered
+  variant sets can change.
+
 ## [0.3.7] - 2026-12-24
 
 ### Fixed

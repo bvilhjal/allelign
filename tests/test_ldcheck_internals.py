@@ -174,6 +174,26 @@ def test_fused_widening_is_bit_identical(kind):
     assert got.tobytes() == want.tobytes()
 
 
+def test_low_rank_windows_read_only_their_rows():
+    """A packed factor has a shape and row indexing; decoding it all is avoided."""
+    class Packed:
+        def __init__(self, U):
+            self.full, self.shape = U, U.shape
+
+        def __getitem__(self, rows):
+            return self.full[rows]
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("the whole factor was decoded")
+
+    U = np.random.default_rng(8).standard_normal((40, 5)).astype(np.float32) / 8
+    block = _lowrank(U, 40, residual_diag=1 - (U.astype(float) ** 2).sum(1))
+    packed = _LowRank(Packed(U), block.residual_diag, block.scale)
+    local = np.arange(3, 23, 2)
+    assert ldcheck._block_size(packed) == 40
+    np.testing.assert_array_equal(_window_ld(packed, local), _widened_the_old_way(block, local))
+
+
 def test_a_drop_evicts_the_window_it_retired(monkeypatch):
     """With room for one tiling, the re-tiled window replaces the stale one."""
     blocks, z = _ar1_blocks(blocks=1, seed=6, flips=(250,))

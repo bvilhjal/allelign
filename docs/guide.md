@@ -279,7 +279,12 @@ checks relative consistency rather than establishing absolute N or phenotype
 scale. Passing `chrom=` allows separate autosomal and non-autosomal anchors.
 `rule="prive"` selects the published asymmetric SD thresholds instead.
 
-The AF and SD thresholds are fixed. Use a matched panel of about 200 or more
+With few cases, the SE of a logistic fit reflects the genotype SD of the cases,
+so $q_j$ of a strong association moves away from 1. Both rules therefore widen
+their limits towards the SD at the frequency that $b_j$ implies in cases. Weak
+effects barely move them.
+
+Apart from that, the AF and SD thresholds are fixed. Use a matched panel of about 200 or more
 samples as a practical starting point. With smaller panels, sampling noise
 in the estimated frequency can cause valid variants to fail, especially rare
 variants in the SD check.

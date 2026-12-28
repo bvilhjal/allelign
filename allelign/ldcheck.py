@@ -115,7 +115,7 @@ def _block_size(block):
                 size = None
         return None if size is None else int(size)
     if _is_lowrank(block):
-        return int(np.asarray(block.U).shape[0])
+        return int(np.shape(block.U)[0])
     arr = np.asarray(block)
     if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
         raise ValueError("each dense LD block must be a square matrix")
@@ -134,7 +134,7 @@ def _window_ld(block, local):
     if hasattr(block, "window") and not isinstance(block, np.ndarray):
         return np.asarray(block.window(local), dtype=_WORK_DTYPE)
     if _is_lowrank(block):
-        factor = np.multiply(np.asarray(block.U)[local],
+        factor = np.multiply(block.U[local],     # packed factors decode these rows only
                              _WORK_DTYPE(block.scale), dtype=_WORK_DTYPE)
         out = factor @ factor.T
         out[np.diag_indices(len(local))] += np.asarray(
